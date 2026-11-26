@@ -1,0 +1,48 @@
+# Talos Server 配置文件
+http_addr = "0.0.0.0:50050"
+grpc_addr = "0.0.0.0:50052"
+node_offline_timeout_sec = 45
+
+[database]
+driver = "sqlite" # 可选: sqlite / mysql
+dsn = "./data/talos.db"
+host = "127.0.0.1"
+port = 3306
+user = "root"
+password = ""
+db = "talos"
+retention_days = 7
+
+[security]
+auth_token = "change-me-cluster-token" # Agent 与 Server 双向流鉴权密钥
+api_key = "change-me-api-key"          # HTTP REST / SSE / MCP 管理接口鉴权密钥(为空则不鉴权)
+blocked_cmd_patterns = []
+
+[metrics_alert]
+enabled = true
+cpu_threshold = 90
+mem_threshold = 90
+disk_threshold = 90
+inode_threshold = 90
+consecutive_count = 3
+
+[alert]
+enabled = false
+webhook_url = ""
+dingtalk_api = ""      # 例如 http://alert-gateway.example.com:9001/dingtalk
+dingtalk_token = ""
+dingtalk_robot = ""    # 例如 test / ops
+mail_api = ""          # 例如 http://alert-gateway.example.com:9001/mail
+mail_token = ""
+mail_sender = "talos"
+maintain_recipient = "devops@example.com"
+suppress_seconds = 300
+
+[ai]
+enabled = true
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+timeout_sec = 45
+read_only_mode = true
+auto_diagnose_on_alert = false

@@ -1,0 +1,8 @@
+vendor
+build
+data
+logs/
+*.db
+*.db-wal
+*.db-shm
+logs/*.log

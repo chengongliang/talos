@@ -1,0 +1,248 @@
+syntax = "proto3";
+
+package talos.v1;
+
+option go_package = "Talos/internal/proto;talospb";
+
+service AgentChannel {
+  // Agent 主动建立全双工长连接流：承载资产注册、负载心跳、配置同步、远程任务下发、实时输出流及自愈事件
+  rpc Connect(stream AgentMessage) returns (stream ServerMessage);
+}
+
+message AgentMessage {
+  string node_id = 1;
+  int64 timestamp_ms = 2;
+  oneof payload {
+    NodeRegister register = 3;
+    NodeMetricsReport metrics = 4;
+    TaskStreamEvent task_event = 5;
+    HealEventReport heal_event = 6;
+    LogReadResponse log_response = 7;
+    FileSyncResponse file_response = 8;
+  }
+}
+
+message ServerMessage {
+  string request_id = 1;
+  int64 timestamp_ms = 2;
+  oneof payload {
+    RegisterAck register_ack = 3;
+    SyncServicesCommand sync_services = 4;
+    RunTaskCommand run_task = 5;
+    CancelTaskCommand cancel_task = 6;
+    ControlAgentCommand control = 7;
+    LogReadRequest log_request = 8;
+    FileSyncCommand file_sync = 9;
+  }
+}
+
+message DiskSummary {
+  string device = 1;
+  string mountpoint = 2;
+  string fstype = 3;
+  uint64 total_bytes = 4;
+}
+
+message PortBinding {
+  string proto = 1;
+  string ip = 2;
+  uint32 port = 3;
+  int32 pid = 4;
+  string process = 5;
+}
+
+message NodeRegister {
+  string node_id = 1;
+  string hostname = 2;
+  string primary_ip = 3;
+  repeated string all_ips = 4;
+  string os = 5;
+  string platform = 6;
+  string arch = 7;
+  string kernel_version = 8;
+  string cpu_model = 9;
+  int32 cpu_cores = 10;
+  uint64 mem_total_bytes = 11;
+  repeated DiskSummary disks = 12;
+  repeated PortBinding listening_ports = 13;
+  string agent_version = 14;
+  map<string, string> labels = 15;
+}
+
+message DiskMetric {
+  string mountpoint = 1;
+  string fstype = 2;
+  uint64 total_bytes = 3;
+  uint64 used_bytes = 4;
+  double used_percent = 5;
+  double inodes_percent = 6;
+}
+
+message NodeMetricsReport {
+  double cpu_percent = 1;
+  double load1 = 2;
+  double load5 = 3;
+  double load15 = 4;
+  uint64 mem_total_bytes = 5;
+  uint64 mem_used_bytes = 6;
+  uint64 mem_available_bytes = 7;
+  double mem_percent = 8;
+  double swap_percent = 9;
+  repeated DiskMetric disks = 10;
+  double net_rx_bytes_per_sec = 11;
+  double net_tx_bytes_per_sec = 12;
+  uint64 fd_allocated = 13;
+  uint64 fd_max = 14;
+  int32 tcp_established = 15;
+  int32 tcp_time_wait = 16;
+  int32 tcp_close_wait = 17;
+  int32 zombie_count = 18;
+  uint64 oom_kill_count = 19;
+  uint64 uptime_sec = 20;
+  repeated PortBinding listening_ports = 21;
+}
+
+enum TaskStage {
+  TASK_STAGE_UNSPECIFIED = 0;
+  TASK_STAGE_STARTED = 1;
+  TASK_STAGE_STDOUT = 2;
+  TASK_STAGE_STDERR = 3;
+  TASK_STAGE_FINISHED = 4;
+  TASK_STAGE_FAILED = 5;
+  TASK_STAGE_CANCELLED = 6;
+}
+
+message TaskStreamEvent {
+  string task_id = 1;
+  string service_name = 2;
+  TaskStage stage = 3;
+  string chunk = 4;
+  int32 exit_code = 5;
+  int64 duration_ms = 6;
+  int64 timestamp_ms = 7;
+}
+
+enum HealEventType {
+  HEAL_EVENT_UNSPECIFIED = 0;
+  HEAL_EVENT_DOWN = 1;
+  HEAL_EVENT_RESTARTING = 2;
+  HEAL_EVENT_RECOVERED = 3;
+  HEAL_EVENT_EXHAUSTED = 4;
+}
+
+message HealEventReport {
+  string event_id = 1;
+  uint64 service_id = 2;
+  string service_name = 3;
+  string env = 4;
+  HealEventType event_type = 5;
+  string reason = 6;
+  int32 restart_count = 7;
+  int32 restart_limit = 8;
+  int64 down_at_ms = 9;
+  int64 recovered_at_ms = 10;
+  int64 duration_ms = 11;
+  string log_snapshot = 12;
+  string metrics_snapshot_json = 13;
+  string last_cmd_output = 14;
+}
+
+message LogReadResponse {
+  string request_id = 1;
+  string file_path = 2;
+  repeated string lines = 3;
+  bool truncated = 4;
+  string error = 5;
+}
+
+message FileSyncResponse {
+  string request_id = 1;
+  string target_path = 2;
+  string backup_path = 3;
+  string sha256 = 4;
+  bool success = 5;
+  string error = 6;
+}
+
+message ServiceSpec {
+  uint64 id = 1;
+  string name = 2;
+  string env = 3;
+  string owner = 4;
+  string cwd = 5;
+  string check_type = 6;
+  string cmdline_pattern = 7;
+  int32 proc_num = 8;
+  string systemd_unit = 9;
+  string docker_container = 10;
+  string check_script = 11;
+  bool check_port = 12;
+  int32 port = 13;
+  bool check_http = 14;
+  string http_url = 15;
+  string http_method = 16;
+  string http_body = 17;
+  string http_json_path = 18;
+  string http_expect = 19;
+  int32 http_timeout_sec = 20;
+  bool check_log = 21;
+  string log_path = 22;
+  string log_keywords = 23;
+  int32 log_clean_max_files = 24;
+  int32 log_clean_max_size_mb = 25;
+  string heal_cmd = 26;
+  int32 restart_limit = 27;
+  int32 check_interval_sec = 28;
+  int32 cooldown_sec = 29;
+  string mail_to = 30;
+}
+
+message RegisterAck {
+  bool accepted = 1;
+  string message = 2;
+  string node_id = 3;
+  int32 collect_interval_sec = 4;
+  repeated ServiceSpec services = 5;
+}
+
+message SyncServicesCommand {
+  repeated ServiceSpec services = 1;
+}
+
+message RunTaskCommand {
+  string task_id = 1;
+  string command = 2;
+  string work_dir = 3;
+  string run_as_user = 4;
+  map<string, string> env = 5;
+  int32 timeout_sec = 6;
+  string source = 7;
+}
+
+message CancelTaskCommand {
+  string task_id = 1;
+}
+
+message ControlAgentCommand {
+  bool has_maintain_mode = 1;
+  bool maintain_mode = 2;
+  int32 collect_interval_sec = 3;
+  bool trigger_immediate_check = 4;
+  string restart_service_name = 5;
+}
+
+message LogReadRequest {
+  string file_path = 1;
+  int32 tail_lines = 2;
+  string keyword = 3;
+  int32 max_bytes = 4;
+}
+
+message FileSyncCommand {
+  string target_path = 1;
+  bytes content = 2;
+  uint32 file_mode = 3;
+  string sha256 = 4;
+  bool backup_existing = 5;
+  string post_cmd = 6;
+}

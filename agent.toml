@@ -1,0 +1,16 @@
+# Talos Agent 配置文件
+node_id = ""
+host_name = ""
+server_addr = "127.0.0.1:50052"
+local_api_addr = "127.0.0.1:50051" # 留空则关闭本地 HTTP 只读状态接口
+state_dir = "./data/agent-state"
+collect_interval_sec = 10
+check_interval_sec = 10
+default_task_timeout_sec = 60
+event_buffer_size = 256
+auth_token = "change-me-cluster-token"
+blocked_cmd_patterns = []
+
+[labels]
+env = "dev"
+role = "app"

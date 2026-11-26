@@ -1,0 +1,19 @@
+[Unit]
+Description=Talos Infrastructure Self-Healing Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/talos/talos-agent run -cd /etc/talos
+WorkingDirectory=/usr/local/talos
+Restart=always
+RestartSec=5
+SuccessExitStatus=0
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=talos-agent
+
+[Install]
+WantedBy=multi-user.target

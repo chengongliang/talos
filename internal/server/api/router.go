@@ -1,0 +1,131 @@
+package api
+
+import (
+	"Talos/conf"
+	talospb "Talos/internal/proto"
+	"Talos/internal/server/ai"
+	"Talos/internal/server/store"
+	"context"
+	"crypto/subtle"
+	"net/http"
+	"strings"
+)
+
+// HubService defines the control-plane operations required by HTTP/SSE handlers.
+type HubService interface {
+	ai.Backend
+	CancelTask(ctx context.Context, taskID string) error
+	RequestFileSync(ctx context.Context, nodeID string, cmd *talospb.FileSyncCommand, actor, source string) (*talospb.FileSyncResponse, error)
+	SubscribeTask(taskID string) (history []store.TaskChunkEvent, ch <-chan store.TaskChunkEvent, done bool, unsubscribe func())
+	SubscribeEvents() (ch <-chan store.GlobalEvent, unsubscribe func())
+	SendTestAlert(ctx context.Context, mailTo string) error
+}
+
+// Handler groups HTTP REST, SSE, and AI/MCP handlers.
+type Handler struct {
+	cfg     *conf.ServerConf
+	repo    *store.Repo
+	hub     HubService
+	toolset *ai.Toolset
+	mcp     *ai.MCPServer
+	llm     *ai.LLMClient
+}
+
+// NewRouter constructs the complete HTTP/SSE/MCP router with CORS and API Key auth middleware.
+func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *ai.Toolset, mcpSrv *ai.MCPServer, llm *ai.LLMClient) http.Handler {
+	h := &Handler{
+		cfg:     cfg,
+		repo:    repo,
+		hub:     hub,
+		toolset: toolset,
+		mcp:     mcpSrv,
+		llm:     llm,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", h.handleHealthz)
+	mux.HandleFunc("GET /ping", h.handleHealthz)
+
+	// Nodes & metrics
+	mux.HandleFunc("GET /api/v1/nodes", h.handleListNodes)
+	mux.HandleFunc("GET /api/v1/nodes/{id}", h.handleGetNode)
+	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", h.handleGetNodeMetrics)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/control", h.handleControlNode)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/logs", h.handleReadNodeLog)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/files", h.handleSyncNodeFile)
+
+	// Services & bindings
+	mux.HandleFunc("GET /api/v1/services", h.handleListServices)
+	mux.HandleFunc("POST /api/v1/services", h.handleCreateService)
+	mux.HandleFunc("PUT /api/v1/services/{id}", h.handleUpdateService)
+	mux.HandleFunc("DELETE /api/v1/services/{id}", h.handleDeleteService)
+	mux.HandleFunc("GET /api/v1/services/{id}/bindings", h.handleGetServiceBindings)
+	mux.HandleFunc("PUT /api/v1/services/{id}/bindings", h.handleReplaceServiceBindings)
+
+	// Remote tasks & real-time SSE streams
+	mux.HandleFunc("POST /api/v1/tasks", h.handleCreateTask)
+	mux.HandleFunc("GET /api/v1/tasks", h.handleListTasks)
+	mux.HandleFunc("GET /api/v1/tasks/{id}", h.handleGetTask)
+	mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", h.handleCancelTask)
+	mux.HandleFunc("GET /api/v1/tasks/{id}/stream", h.handleStreamTaskSSE)
+	mux.HandleFunc("GET /api/v1/events/stream", h.handleStreamEventsSSE)
+
+	// Self-healing history & security audit logs
+	mux.HandleFunc("GET /api/v1/heal-events", h.handleListHealEvents)
+	mux.HandleFunc("GET /api/v1/audit-logs", h.handleListAuditLogs)
+	mux.HandleFunc("POST /api/v1/alerts/test", h.handleTestAlert)
+
+	// MCP & AI integration
+	if mcpSrv != nil {
+		mux.Handle("/mcp", mcpSrv)
+	}
+	mux.HandleFunc("GET /api/v1/ai/tools", h.handleListAITools)
+	mux.HandleFunc("POST /api/v1/ai/call", h.handleCallAITool)
+	mux.HandleFunc("POST /api/v1/ai/chat", h.handleAIChat)
+
+	return h.corsMiddleware(h.authMiddleware(mux))
+}
+
+func (h *Handler) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Caller")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/ping" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		expected := strings.TrimSpace(h.cfg.Security.APIKey)
+		if expected == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if provided == "" {
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+				provided = strings.TrimSpace(auth[7:])
+			}
+		}
+		if provided == "" {
+			provided = strings.TrimSpace(r.URL.Query().Get("api_key"))
+		}
+
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
