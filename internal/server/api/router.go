@@ -20,6 +20,10 @@ type HubService interface {
 	SubscribeEvents() (ch <-chan store.GlobalEvent, unsubscribe func())
 	PublishGlobalEvent(ev store.GlobalEvent)
 	ClearServiceHealState(nodeIDs []string, serviceNames ...string)
+	GetMetricsAlertSettings() store.MetricsAlertSettingsResponse
+	UpdateMetricsAlertSettings(ctx context.Context, settings store.MetricsAlertSettings, actor, source string) (store.MetricsAlertSettingsResponse, error)
+	ResetMetricsAlertSettings(ctx context.Context, actor, source string) (store.MetricsAlertSettingsResponse, error)
+	SetNodeMetricsAlertEnabled(ctx context.Context, nodeID string, enabled bool, actor, source string) (*store.Node, error)
 	SendTestAlert(ctx context.Context, mailTo string) error
 }
 
@@ -53,6 +57,7 @@ func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *
 	mux.HandleFunc("GET /api/v1/nodes/{id}", h.handleGetNode)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", h.handleGetNodeMetrics)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/control", h.handleControlNode)
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/metrics-alert", h.handleSetNodeMetricsAlert)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/logs", h.handleReadNodeLog)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/files", h.handleSyncNodeFile)
 
@@ -73,10 +78,13 @@ func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *
 	mux.HandleFunc("GET /api/v1/tasks/{id}/stream", h.handleStreamTaskSSE)
 	mux.HandleFunc("GET /api/v1/events/stream", h.handleStreamEventsSSE)
 
-	// Self-healing history & security audit logs
+	// Self-healing history, runtime settings & security audit logs
 	mux.HandleFunc("GET /api/v1/heal-events", h.handleListHealEvents)
 	mux.HandleFunc("GET /api/v1/audit-logs", h.handleListAuditLogs)
 	mux.HandleFunc("POST /api/v1/alerts/test", h.handleTestAlert)
+	mux.HandleFunc("GET /api/v1/settings/metrics-alert", h.handleGetMetricsAlertSettings)
+	mux.HandleFunc("PUT /api/v1/settings/metrics-alert", h.handleUpdateMetricsAlertSettings)
+	mux.HandleFunc("POST /api/v1/settings/metrics-alert/reset", h.handleResetMetricsAlertSettings)
 
 	// MCP & AI integration
 	if mcpSrv != nil {

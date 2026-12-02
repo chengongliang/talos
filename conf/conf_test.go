@@ -122,4 +122,32 @@ host = "db.local"
 	if cfg.Database.DSN != "" {
 		t.Fatalf("expected empty default database DSN for mysql config, got %q", cfg.Database.DSN)
 	}
+	if cfg.MetricsAlert.HysteresisPercent != 5 || cfg.MetricsAlert.RecoveryConsecutiveCount != 3 || !cfg.MetricsAlert.OOMAlertEnabled {
+		t.Fatalf("unexpected default metrics_alert anti-flapping fields: %+v", cfg.MetricsAlert)
+	}
+}
+
+func TestLoadServerConfigMetricsAlertOverrides(t *testing.T) {
+	dir := t.TempDir()
+	tomlContent := `
+[metrics_alert]
+enabled = true
+cpu_threshold = 85
+consecutive_count = 6
+hysteresis_percent = 0
+recovery_consecutive_count = 4
+oom_alert_enabled = false
+`
+	if err := os.WriteFile(filepath.Join(dir, "server.toml"), []byte(tomlContent), 0600); err != nil {
+		t.Fatalf("write server.toml: %v", err)
+	}
+	cfg, err := LoadServerConfig(ServerLoadOptions{ConfDir: dir})
+	if err != nil {
+		t.Fatalf("LoadServerConfig failed: %v", err)
+	}
+	if cfg.MetricsAlert.CPUThreshold != 85 || cfg.MetricsAlert.ConsecutiveCount != 6 ||
+		cfg.MetricsAlert.HysteresisPercent != 0 || cfg.MetricsAlert.RecoveryConsecutiveCount != 4 ||
+		cfg.MetricsAlert.OOMAlertEnabled {
+		t.Fatalf("unexpected overridden metrics_alert config: %+v", cfg.MetricsAlert)
+	}
 }

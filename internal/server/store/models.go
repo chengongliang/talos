@@ -2,32 +2,40 @@ package store
 
 import (
 	talospb "Talos/internal/proto"
+	"fmt"
+	"math"
 	"time"
 )
 
 // Node stores registered infrastructure node metadata, labels, and latest telemetry snapshot.
 type Node struct {
-	ID                 string    `gorm:"primaryKey;size:128" json:"id"`
-	Hostname           string    `gorm:"size:128;index" json:"hostname"`
-	PrimaryIP          string    `gorm:"size:64;index" json:"primary_ip"`
-	AllIPsJSON         string    `gorm:"type:text" json:"all_ips_json"`
-	OS                 string    `gorm:"size:64" json:"os"`
-	Platform           string    `gorm:"size:128" json:"platform"`
-	Arch               string    `gorm:"size:32" json:"arch"`
-	KernelVersion      string    `gorm:"size:128" json:"kernel_version"`
-	CPUModel           string    `gorm:"size:255" json:"cpu_model"`
-	CPUCores           int32     `json:"cpu_cores"`
-	MemTotalBytes      uint64    `json:"mem_total_bytes"`
-	DisksJSON          string    `gorm:"type:text" json:"disks_json"`
-	ListeningPortsJSON string    `gorm:"type:text" json:"listening_ports_json"`
-	LabelsJSON         string    `gorm:"type:text" json:"labels_json"`
-	AgentVersion       string    `gorm:"size:32" json:"agent_version"`
-	Online             bool      `gorm:"index" json:"online"`
-	MaintainMode       bool      `json:"maintain_mode"`
-	LastSeenAt         time.Time `gorm:"index" json:"last_seen_at"`
-	LastMetricsJSON    string    `gorm:"type:text" json:"last_metrics_json"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                  string    `gorm:"primaryKey;size:128" json:"id"`
+	Hostname            string    `gorm:"size:128;index" json:"hostname"`
+	PrimaryIP           string    `gorm:"size:64;index" json:"primary_ip"`
+	AllIPsJSON          string    `gorm:"type:text" json:"all_ips_json"`
+	OS                  string    `gorm:"size:64" json:"os"`
+	Platform            string    `gorm:"size:128" json:"platform"`
+	Arch                string    `gorm:"size:32" json:"arch"`
+	KernelVersion       string    `gorm:"size:128" json:"kernel_version"`
+	CPUModel            string    `gorm:"size:255" json:"cpu_model"`
+	CPUCores            int32     `json:"cpu_cores"`
+	MemTotalBytes       uint64    `json:"mem_total_bytes"`
+	DisksJSON           string    `gorm:"type:text" json:"disks_json"`
+	ListeningPortsJSON  string    `gorm:"type:text" json:"listening_ports_json"`
+	LabelsJSON          string    `gorm:"type:text" json:"labels_json"`
+	AgentVersion        string    `gorm:"size:32" json:"agent_version"`
+	Online              bool      `gorm:"index" json:"online"`
+	MaintainMode        bool      `json:"maintain_mode"`
+	MetricsAlertEnabled *bool     `gorm:"column:metrics_alert_enabled;not null;default:true" json:"metrics_alert_enabled"`
+	LastSeenAt          time.Time `gorm:"index" json:"last_seen_at"`
+	LastMetricsJSON     string    `gorm:"type:text" json:"last_metrics_json"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// IsMetricsAlertEnabled reports whether host metric alerting is enabled for this node (default true).
+func (n Node) IsMetricsAlertEnabled() bool {
+	return n.MetricsAlertEnabled == nil || *n.MetricsAlertEnabled
 }
 
 // NodeMetric stores periodic time-series load and system health metrics.
@@ -224,4 +232,73 @@ type GlobalEvent struct {
 	Severity    string `json:"severity"`
 	TimestampMs int64  `json:"timestamp_ms"`
 	Data        any    `json:"data,omitempty"`
+}
+
+// SystemSetting stores runtime JSON configuration overrides persisted in the database.
+type SystemSetting struct {
+	Key       string    `gorm:"column:setting_key;primaryKey;size:64" json:"key"`
+	ValueJSON string    `gorm:"type:text" json:"value_json"`
+	UpdatedBy string    `gorm:"size:128" json:"updated_by"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SettingKeyMetricsAlert is the system_settings key for runtime host metrics alert configuration.
+const SettingKeyMetricsAlert = "metrics_alert"
+
+// MetricsAlertSettings holds runtime-configurable host metrics alerting and anti-flapping thresholds.
+type MetricsAlertSettings struct {
+	Enabled                  bool    `json:"enabled"`
+	CPUThreshold             float64 `json:"cpu_threshold"`
+	MemThreshold             float64 `json:"mem_threshold"`
+	DiskThreshold            float64 `json:"disk_threshold"`
+	InodeThreshold           float64 `json:"inode_threshold"`
+	ConsecutiveCount         int     `json:"consecutive_count"`
+	HysteresisPercent        float64 `json:"hysteresis_percent"`
+	RecoveryConsecutiveCount int     `json:"recovery_consecutive_count"`
+	SuppressSeconds          int     `json:"suppress_seconds"`
+	OOMAlertEnabled          bool    `json:"oom_alert_enabled"`
+}
+
+// MetricsAlertSettingsResponse includes effective settings plus provenance metadata.
+type MetricsAlertSettingsResponse struct {
+	MetricsAlertSettings
+	Source    string `json:"source"`
+	UpdatedBy string `json:"updated_by"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// ValidateMetricsAlertSettings verifies numeric bounds and cross-field consistency.
+func ValidateMetricsAlertSettings(s MetricsAlertSettings) error {
+	thresholds := []struct {
+		name string
+		val  float64
+	}{
+		{"cpu_threshold", s.CPUThreshold},
+		{"mem_threshold", s.MemThreshold},
+		{"disk_threshold", s.DiskThreshold},
+		{"inode_threshold", s.InodeThreshold},
+	}
+	for _, th := range thresholds {
+		if math.IsNaN(th.val) || math.IsInf(th.val, 0) || th.val < 0 || th.val > 100 {
+			return fmt.Errorf("%s must be between 0 and 100", th.name)
+		}
+	}
+	if s.ConsecutiveCount < 1 || s.ConsecutiveCount > 360 {
+		return fmt.Errorf("consecutive_count must be between 1 and 360")
+	}
+	if s.RecoveryConsecutiveCount < 1 || s.RecoveryConsecutiveCount > 360 {
+		return fmt.Errorf("recovery_consecutive_count must be between 1 and 360")
+	}
+	if math.IsNaN(s.HysteresisPercent) || math.IsInf(s.HysteresisPercent, 0) || s.HysteresisPercent < 0 || s.HysteresisPercent > 50 {
+		return fmt.Errorf("hysteresis_percent must be between 0 and 50")
+	}
+	for _, th := range thresholds {
+		if th.val > 0 && s.HysteresisPercent >= th.val {
+			return fmt.Errorf("hysteresis_percent (%.1f) must be less than enabled %s (%.1f)", s.HysteresisPercent, th.name, th.val)
+		}
+	}
+	if s.SuppressSeconds < 0 || s.SuppressSeconds > 86400 {
+		return fmt.Errorf("suppress_seconds must be between 0 and 86400")
+	}
+	return nil
 }

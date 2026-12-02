@@ -323,3 +323,121 @@ func TestPersistedTimestampsNormalizedToUTC8(t *testing.T) {
 	}
 	assertUTC8Zone(t, "audit.CreatedAt", logs[0].CreatedAt)
 }
+
+func TestSystemSettingsAndNodeMetricsAlertPersistence(t *testing.T) {
+	repo := openTestRepo(t)
+	ctx := context.Background()
+
+	// 1. SystemSetting CRUD + UTC+8 timestamp.
+	if _, err := repo.GetSystemSetting(ctx, SettingKeyMetricsAlert); !IsNotFound(err) {
+		t.Fatalf("expected ErrRecordNotFound before save, got %v", err)
+	}
+	if err := repo.SaveSystemSetting(ctx, &SystemSetting{
+		Key:       SettingKeyMetricsAlert,
+		ValueJSON: `{"enabled":true}`,
+		UpdatedBy: "admin",
+	}); err != nil {
+		t.Fatalf("SaveSystemSetting create: %v", err)
+	}
+	if err := repo.SaveSystemSetting(ctx, &SystemSetting{
+		Key:       SettingKeyMetricsAlert,
+		ValueJSON: `{"enabled":false}`,
+		UpdatedBy: "ops",
+	}); err != nil {
+		t.Fatalf("SaveSystemSetting upsert: %v", err)
+	}
+	gotSetting, err := repo.GetSystemSetting(ctx, SettingKeyMetricsAlert)
+	if err != nil {
+		t.Fatalf("GetSystemSetting: %v", err)
+	}
+	if gotSetting.ValueJSON != `{"enabled":false}` || gotSetting.UpdatedBy != "ops" {
+		t.Fatalf("unexpected system setting: %+v", gotSetting)
+	}
+	assertUTC8Zone(t, "setting.UpdatedAt", gotSetting.UpdatedAt)
+
+	if err := repo.DeleteSystemSetting(ctx, SettingKeyMetricsAlert); err != nil {
+		t.Fatalf("DeleteSystemSetting: %v", err)
+	}
+	if _, err := repo.GetSystemSetting(ctx, SettingKeyMetricsAlert); !IsNotFound(err) {
+		t.Fatalf("expected ErrRecordNotFound after delete, got %v", err)
+	}
+
+	// 2. Node.MetricsAlertEnabled defaults to true, survives UpsertNodeRegistration reconnects, and supports MySQL-safe idempotent toggle.
+	if err := repo.UpsertNodeRegistration(ctx, &Node{
+		ID:        "node-alert-1",
+		Hostname:  "alert-host",
+		PrimaryIP: "10.0.0.21",
+	}); err != nil {
+		t.Fatalf("UpsertNodeRegistration initial: %v", err)
+	}
+	node, err := repo.GetNode(ctx, "node-alert-1")
+	if err != nil || !node.IsMetricsAlertEnabled() {
+		t.Fatalf("expected default metrics_alert_enabled=true, got node=%+v err=%v", node, err)
+	}
+
+	// Toggle OFF + idempotent repeat OFF.
+	updated, err := repo.SetNodeMetricsAlertEnabled(ctx, "node-alert-1", false)
+	if err != nil || updated.IsMetricsAlertEnabled() {
+		t.Fatalf("expected metrics_alert_enabled=false, got node=%+v err=%v", updated, err)
+	}
+	updatedAgain, err := repo.SetNodeMetricsAlertEnabled(ctx, "node-alert-1", false)
+	if err != nil || updatedAgain.IsMetricsAlertEnabled() {
+		t.Fatalf("expected idempotent repeat metrics_alert_enabled=false to succeed, got node=%+v err=%v", updatedAgain, err)
+	}
+
+	// Re-registration must preserve persisted metrics_alert_enabled=false.
+	if err := repo.UpsertNodeRegistration(ctx, &Node{
+		ID:        "node-alert-1",
+		Hostname:  "alert-host-renamed",
+		PrimaryIP: "10.0.0.21",
+	}); err != nil {
+		t.Fatalf("UpsertNodeRegistration reconnect: %v", err)
+	}
+	afterReconnect, err := repo.GetNode(ctx, "node-alert-1")
+	if err != nil || afterReconnect.IsMetricsAlertEnabled() || afterReconnect.Hostname != "alert-host-renamed" {
+		t.Fatalf("expected reconnect to preserve metrics_alert_enabled=false and update hostname, got %+v err=%v", afterReconnect, err)
+	}
+
+	disabledIDs, err := repo.ListMetricsAlertDisabledNodeIDs(ctx)
+	if err != nil || len(disabledIDs) != 1 || disabledIDs[0] != "node-alert-1" {
+		t.Fatalf("unexpected disabled node IDs: %v err=%v", disabledIDs, err)
+	}
+
+	// Unknown node returns ErrRecordNotFound.
+	if _, err := repo.SetNodeMetricsAlertEnabled(ctx, "missing-node", false); !IsNotFound(err) {
+		t.Fatalf("expected ErrRecordNotFound for unknown node, got %v", err)
+	}
+
+	// 3. ValidateMetricsAlertSettings boundaries.
+	valid := MetricsAlertSettings{
+		Enabled:                  true,
+		CPUThreshold:             90,
+		MemThreshold:             85,
+		DiskThreshold:            0, // disabled metric allowed
+		InodeThreshold:           90,
+		ConsecutiveCount:         6,
+		HysteresisPercent:        5,
+		RecoveryConsecutiveCount: 3,
+		SuppressSeconds:          300,
+		OOMAlertEnabled:          true,
+	}
+	if err := ValidateMetricsAlertSettings(valid); err != nil {
+		t.Fatalf("expected valid settings to pass, got %v", err)
+	}
+	badHyst := valid
+	badHyst.MemThreshold = 5
+	badHyst.HysteresisPercent = 5
+	if err := ValidateMetricsAlertSettings(badHyst); err == nil {
+		t.Fatal("expected hysteresis_percent >= enabled threshold to be rejected")
+	}
+	badCount := valid
+	badCount.ConsecutiveCount = 361
+	if err := ValidateMetricsAlertSettings(badCount); err == nil {
+		t.Fatal("expected consecutive_count > 360 to be rejected")
+	}
+	badSuppress := valid
+	badSuppress.SuppressSeconds = 86401
+	if err := ValidateMetricsAlertSettings(badSuppress); err == nil {
+		t.Fatal("expected suppress_seconds > 86400 to be rejected")
+	}
+}

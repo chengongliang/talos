@@ -731,6 +731,284 @@ func TestServiceMonitoringToggleEndToEnd(t *testing.T) {
 	})
 }
 
+func TestMetricsAlertSettingsAndNodeToggleEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "settings_e2e.db")
+
+	newSrvCfg := func() *conf.ServerConf {
+		return &conf.ServerConf{
+			HTTPAddr:              "127.0.0.1:0",
+			GRPCAddr:              "127.0.0.1:0",
+			NodeOfflineTimeoutSec: 30,
+			Database: conf.DatabaseConf{
+				Driver:        "sqlite",
+				DSN:           dbPath,
+				RetentionDays: 7,
+			},
+			Security: conf.SecurityConf{
+				AuthToken: "settings-token",
+				APIKey:    "settings-api-key",
+			},
+			MetricsAlert: conf.MetricsAlertConf{
+				Enabled:                  true,
+				CPUThreshold:             90,
+				MemThreshold:             90,
+				DiskThreshold:            90,
+				InodeThreshold:           90,
+				ConsecutiveCount:         3,
+				HysteresisPercent:        5,
+				RecoveryConsecutiveCount: 3,
+				OOMAlertEnabled:          true,
+			},
+			Alert: conf.AlertConf{
+				Enabled:         false,
+				SuppressSeconds: 300,
+			},
+			AI: conf.AIConf{Enabled: false},
+		}
+	}
+
+	srv1, err := server.New(newSrvCfg())
+	if err != nil {
+		t.Fatalf("server.New(1): %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	wait1, err := srv1.Start(ctx1)
+	if err != nil {
+		t.Fatalf("srv1.Start: %v", err)
+	}
+	srv1Done := make(chan error, 1)
+	go func() { srv1Done <- wait1() }()
+
+	baseHTTP1 := "http://" + srv1.HTTPAddr()
+
+	// 1. GET initial settings returns baseline config defaults with source="config".
+	var settingsResp struct {
+		Enabled                  bool    `json:"enabled"`
+		CPUThreshold             float64 `json:"cpu_threshold"`
+		MemThreshold             float64 `json:"mem_threshold"`
+		DiskThreshold            float64 `json:"disk_threshold"`
+		InodeThreshold           float64 `json:"inode_threshold"`
+		ConsecutiveCount         int     `json:"consecutive_count"`
+		HysteresisPercent        float64 `json:"hysteresis_percent"`
+		RecoveryConsecutiveCount int     `json:"recovery_consecutive_count"`
+		SuppressSeconds          int     `json:"suppress_seconds"`
+		OOMAlertEnabled          bool    `json:"oom_alert_enabled"`
+		Source                   string  `json:"source"`
+		UpdatedBy                string  `json:"updated_by"`
+		UpdatedAt                string  `json:"updated_at"`
+	}
+	if c := doJSON(t, "GET", baseHTTP1+"/api/v1/settings/metrics-alert", "settings-api-key", nil, &settingsResp); c != http.StatusOK {
+		t.Fatalf("GET settings failed: %d", c)
+	}
+	if settingsResp.Source != "config" || settingsResp.CPUThreshold != 90 || settingsResp.HysteresisPercent != 5 || !settingsResp.OOMAlertEnabled {
+		t.Fatalf("unexpected initial settings: %+v", settingsResp)
+	}
+
+	// 2. PUT invalid settings returns 400.
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/settings/metrics-alert", "settings-api-key", map[string]any{
+		"enabled":                    true,
+		"cpu_threshold":              10,
+		"mem_threshold":              90,
+		"disk_threshold":             90,
+		"inode_threshold":            90,
+		"consecutive_count":          6,
+		"hysteresis_percent":         10, // invalid: >= cpu_threshold
+		"recovery_consecutive_count": 3,
+		"suppress_seconds":           300,
+		"oom_alert_enabled":          true,
+	}, nil); c != http.StatusBadRequest {
+		t.Fatalf("expected 400 for hysteresis >= threshold, got %d", c)
+	}
+
+	// Subscribe to SSE events to verify settings & node toggle broadcasts.
+	evCh, unsubEvents := srv1.Hub().SubscribeEvents()
+	defer unsubEvents()
+
+	// 3. PUT valid settings persists to DB (preserving false/0 values), emits SSE & audit.
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/settings/metrics-alert", "settings-api-key", map[string]any{
+		"enabled":                    true,
+		"cpu_threshold":              85,
+		"mem_threshold":              88,
+		"disk_threshold":             0,
+		"inode_threshold":            92,
+		"consecutive_count":          6,
+		"hysteresis_percent":         8,
+		"recovery_consecutive_count": 4,
+		"suppress_seconds":           600,
+		"oom_alert_enabled":          false,
+	}, &settingsResp); c != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d", c)
+	}
+	if settingsResp.Source != "db" || settingsResp.CPUThreshold != 85 || settingsResp.DiskThreshold != 0 ||
+		settingsResp.ConsecutiveCount != 6 || settingsResp.HysteresisPercent != 8 ||
+		settingsResp.RecoveryConsecutiveCount != 4 || settingsResp.SuppressSeconds != 600 ||
+		settingsResp.OOMAlertEnabled || settingsResp.UpdatedAt == "" {
+		t.Fatalf("unexpected updated settings: %+v", settingsResp)
+	}
+
+	waitEventType := func(wantType string) {
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.Type == wantType {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("expected global event %q", wantType)
+			}
+		}
+	}
+	waitEventType("settings.metrics_alert_updated")
+
+	// 4. Register an agent, then stop it so we verify per-node toggle works on BOTH online and offline nodes.
+	nodeID := "settings-node-1"
+	agCtx, cancelAg := context.WithCancel(ctx1)
+	ag, err := agent.New(&conf.AgentConf{
+		NodeID:                nodeID,
+		HostName:              "settings-host",
+		ServerAddr:            srv1.GRPCAddr(),
+		LocalAPIAddr:          "",
+		StateDir:              filepath.Join(tmp, "agent-state"),
+		CollectIntervalSec:    2,
+		CheckIntervalSec:      2,
+		DefaultTaskTimeoutSec: 10,
+		EventBufferSize:       32,
+		AuthToken:             "settings-token",
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	agDone := make(chan error, 1)
+	go func() { agDone <- ag.Run(agCtx) }()
+
+	waitUntil(t, 8*time.Second, func() bool {
+		return srv1.Hub().IsNodeOnline(nodeID)
+	})
+
+	// Stop agent so node becomes offline.
+	cancelAg()
+	<-agDone
+	waitUntil(t, 5*time.Second, func() bool {
+		return !srv1.Hub().IsNodeOnline(nodeID)
+	})
+
+	// Validation: 400 missing enabled, 404 unknown node.
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/nodes/"+nodeID+"/metrics-alert", "settings-api-key", map[string]any{}, nil); c != http.StatusBadRequest {
+		t.Fatalf("expected 400 when enabled missing, got %d", c)
+	}
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/nodes/unknown-node/metrics-alert", "settings-api-key", map[string]any{"enabled": false}, nil); c != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node, got %d", c)
+	}
+
+	// Toggle offline node OFF (and idempotent repeat OFF).
+	var nodeResp struct {
+		ID                  string `json:"id"`
+		Online              bool   `json:"online"`
+		MetricsAlertEnabled *bool  `json:"metrics_alert_enabled"`
+	}
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/nodes/"+nodeID+"/metrics-alert", "settings-api-key", map[string]any{"enabled": false}, &nodeResp); c != http.StatusOK || nodeResp.MetricsAlertEnabled == nil || *nodeResp.MetricsAlertEnabled {
+		t.Fatalf("expected offline node metrics-alert toggle OFF to succeed, got code=%d resp=%+v", c, nodeResp)
+	}
+	waitEventType("node.metrics_alert_toggled")
+
+	if c := doJSON(t, "PUT", baseHTTP1+"/api/v1/nodes/"+nodeID+"/metrics-alert", "settings-api-key", map[string]any{"enabled": false}, &nodeResp); c != http.StatusOK || nodeResp.MetricsAlertEnabled == nil || *nodeResp.MetricsAlertEnabled {
+		t.Fatalf("expected idempotent offline node toggle OFF to succeed, got code=%d resp=%+v", c, nodeResp)
+	}
+
+	// Shut down srv1 and start srv2 on the SAME SQLite DB to verify persistence across restarts!
+	cancel1()
+	<-srv1Done
+
+	srv2, err := server.New(newSrvCfg())
+	if err != nil {
+		t.Fatalf("server.New(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	wait2, err := srv2.Start(ctx2)
+	if err != nil {
+		t.Fatalf("srv2.Start: %v", err)
+	}
+	srv2Done := make(chan error, 1)
+	go func() { srv2Done <- wait2() }()
+	t.Cleanup(func() {
+		cancel2()
+		select {
+		case <-srv2Done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	baseHTTP2 := "http://" + srv2.HTTPAddr()
+
+	// Persisted DB settings survive restart.
+	if c := doJSON(t, "GET", baseHTTP2+"/api/v1/settings/metrics-alert", "settings-api-key", nil, &settingsResp); c != http.StatusOK {
+		t.Fatalf("GET settings after restart failed: %d", c)
+	}
+	if settingsResp.Source != "db" || settingsResp.CPUThreshold != 85 || settingsResp.DiskThreshold != 0 ||
+		settingsResp.ConsecutiveCount != 6 || settingsResp.HysteresisPercent != 8 ||
+		settingsResp.RecoveryConsecutiveCount != 4 || settingsResp.SuppressSeconds != 600 ||
+		settingsResp.OOMAlertEnabled {
+		t.Fatalf("expected DB settings to survive restart, got %+v", settingsResp)
+	}
+
+	// Persisted node metrics_alert_enabled=false survives restart AND agent reconnect!
+	ag2, err := agent.New(&conf.AgentConf{
+		NodeID:                nodeID,
+		HostName:              "settings-host",
+		ServerAddr:            srv2.GRPCAddr(),
+		LocalAPIAddr:          "",
+		StateDir:              filepath.Join(tmp, "agent-state"),
+		CollectIntervalSec:    2,
+		CheckIntervalSec:      2,
+		DefaultTaskTimeoutSec: 10,
+		EventBufferSize:       32,
+		AuthToken:             "settings-token",
+	})
+	if err != nil {
+		t.Fatalf("agent.New(2): %v", err)
+	}
+	go func() { _ = ag2.Run(ctx2) }()
+	waitUntil(t, 8*time.Second, func() bool {
+		return srv2.Hub().IsNodeOnline(nodeID)
+	})
+
+	if c := doJSON(t, "GET", baseHTTP2+"/api/v1/nodes/"+nodeID, "settings-api-key", nil, &nodeResp); c != http.StatusOK || !nodeResp.Online || nodeResp.MetricsAlertEnabled == nil || *nodeResp.MetricsAlertEnabled {
+		t.Fatalf("expected node metrics_alert_enabled=false to survive restart & reconnect, got code=%d resp=%+v", c, nodeResp)
+	}
+
+	// 5. Reset settings back to config defaults.
+	if c := doJSON(t, "POST", baseHTTP2+"/api/v1/settings/metrics-alert/reset", "settings-api-key", nil, &settingsResp); c != http.StatusOK {
+		t.Fatalf("POST reset failed: %d", c)
+	}
+	if settingsResp.Source != "config" || settingsResp.CPUThreshold != 90 || settingsResp.ConsecutiveCount != 3 ||
+		settingsResp.HysteresisPercent != 5 || settingsResp.RecoveryConsecutiveCount != 3 ||
+		settingsResp.SuppressSeconds != 300 || !settingsResp.OOMAlertEnabled {
+		t.Fatalf("unexpected settings after reset: %+v", settingsResp)
+	}
+
+	// Verify audit logs captured update, toggle, and reset actions.
+	var auditResp struct {
+		Logs []struct {
+			Action string `json:"action"`
+		} `json:"logs"`
+	}
+	if c := doJSON(t, "GET", baseHTTP2+"/api/v1/audit-logs?source=api&page_size=50", "settings-api-key", nil, &auditResp); c != http.StatusOK {
+		t.Fatalf("GET audit-logs failed: %d", c)
+	}
+	actions := map[string]bool{}
+	for _, l := range auditResp.Logs {
+		actions[l.Action] = true
+	}
+	for _, want := range []string{"update_metrics_alert_settings", "toggle_node_metrics_alert", "reset_metrics_alert_settings"} {
+		if !actions[want] {
+			t.Fatalf("expected audit action %q in %+v", want, actions)
+		}
+	}
+}
+
 func doJSON(t *testing.T, method, url, apiKey string, body any, out any) int {
 	t.Helper()
 	var r io.Reader

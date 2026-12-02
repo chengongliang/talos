@@ -46,25 +46,26 @@ func callerFromReq(r *http.Request) string {
 }
 
 type nodeResponse struct {
-	ID             string         `json:"id"`
-	Hostname       string         `json:"hostname"`
-	PrimaryIP      string         `json:"primary_ip"`
-	AllIPs         []string       `json:"all_ips,omitempty"`
-	OS             string         `json:"os"`
-	Platform       string         `json:"platform"`
-	Arch           string         `json:"arch"`
-	KernelVersion  string         `json:"kernel_version"`
-	CPUModel       string         `json:"cpu_model"`
-	CPUCores       int32          `json:"cpu_cores"`
-	MemTotalBytes  uint64         `json:"mem_total_bytes"`
-	Disks          any            `json:"disks,omitempty"`
-	ListeningPorts any            `json:"listening_ports,omitempty"`
-	Labels         map[string]any `json:"labels,omitempty"`
-	AgentVersion   string         `json:"agent_version"`
-	Online         bool           `json:"online"`
-	MaintainMode   bool           `json:"maintain_mode"`
-	LastSeenAt     time.Time      `json:"last_seen_at"`
-	LatestMetrics  any            `json:"latest_metrics,omitempty"`
+	ID                  string         `json:"id"`
+	Hostname            string         `json:"hostname"`
+	PrimaryIP           string         `json:"primary_ip"`
+	AllIPs              []string       `json:"all_ips,omitempty"`
+	OS                  string         `json:"os"`
+	Platform            string         `json:"platform"`
+	Arch                string         `json:"arch"`
+	KernelVersion       string         `json:"kernel_version"`
+	CPUModel            string         `json:"cpu_model"`
+	CPUCores            int32          `json:"cpu_cores"`
+	MemTotalBytes       uint64         `json:"mem_total_bytes"`
+	Disks               any            `json:"disks,omitempty"`
+	ListeningPorts      any            `json:"listening_ports,omitempty"`
+	Labels              map[string]any `json:"labels,omitempty"`
+	AgentVersion        string         `json:"agent_version"`
+	Online              bool           `json:"online"`
+	MaintainMode        bool           `json:"maintain_mode"`
+	MetricsAlertEnabled bool           `json:"metrics_alert_enabled"`
+	LastSeenAt          time.Time      `json:"last_seen_at"`
+	LatestMetrics       any            `json:"latest_metrics,omitempty"`
 }
 
 func (h *Handler) toNodeResponse(n store.Node, detailed bool) nodeResponse {
@@ -73,22 +74,23 @@ func (h *Handler) toNodeResponse(n store.Node, detailed bool) nodeResponse {
 	_ = json.Unmarshal([]byte(n.LastMetricsJSON), &latest)
 
 	resp := nodeResponse{
-		ID:            n.ID,
-		Hostname:      n.Hostname,
-		PrimaryIP:     n.PrimaryIP,
-		OS:            n.OS,
-		Platform:      n.Platform,
-		Arch:          n.Arch,
-		KernelVersion: n.KernelVersion,
-		CPUModel:      n.CPUModel,
-		CPUCores:      n.CPUCores,
-		MemTotalBytes: n.MemTotalBytes,
-		Labels:        labels,
-		AgentVersion:  n.AgentVersion,
-		Online:        n.Online && h.hub.IsNodeOnline(n.ID),
-		MaintainMode:  n.MaintainMode,
-		LastSeenAt:    n.LastSeenAt,
-		LatestMetrics: latest,
+		ID:                  n.ID,
+		Hostname:            n.Hostname,
+		PrimaryIP:           n.PrimaryIP,
+		OS:                  n.OS,
+		Platform:            n.Platform,
+		Arch:                n.Arch,
+		KernelVersion:       n.KernelVersion,
+		CPUModel:            n.CPUModel,
+		CPUCores:            n.CPUCores,
+		MemTotalBytes:       n.MemTotalBytes,
+		Labels:              labels,
+		AgentVersion:        n.AgentVersion,
+		Online:              n.Online && h.hub.IsNodeOnline(n.ID),
+		MaintainMode:        n.MaintainMode,
+		MetricsAlertEnabled: n.IsMetricsAlertEnabled(),
+		LastSeenAt:          n.LastSeenAt,
+		LatestMetrics:       latest,
 	}
 	if detailed {
 		var allIPs []string
@@ -193,6 +195,27 @@ func (h *Handler) handleControlNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "dispatched"})
+}
+
+func (h *Handler) handleSetNodeMetricsAlert(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled (boolean) is required")
+		return
+	}
+	node, err := h.hub.SetNodeMetricsAlertEnabled(r.Context(), id, *req.Enabled, callerFromReq(r), "api")
+	if err != nil {
+		if store.IsNotFound(err) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, h.toNodeResponse(*node, false))
 }
 
 func (h *Handler) handleReadNodeLog(w http.ResponseWriter, r *http.Request) {
@@ -740,4 +763,35 @@ func (h *Handler) handleTestAlert(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "sent",
 	})
+}
+
+func (h *Handler) handleGetMetricsAlertSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.hub.GetMetricsAlertSettings())
+}
+
+func (h *Handler) handleUpdateMetricsAlertSettings(w http.ResponseWriter, r *http.Request) {
+	var req store.MetricsAlertSettings
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if err := store.ValidateMetricsAlertSettings(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := h.hub.UpdateMetricsAlertSettings(r.Context(), req, callerFromReq(r), "api")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleResetMetricsAlertSettings(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.hub.ResetMetricsAlertSettings(r.Context(), callerFromReq(r), "api")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

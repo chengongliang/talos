@@ -59,14 +59,17 @@ type SecurityConf struct {
 	BlockedCmdPatterns []string `mapstructure:"blocked_cmd_patterns" json:"blocked_cmd_patterns"`
 }
 
-// MetricsAlertConf defines host metric thresholds for alerts.
+// MetricsAlertConf defines host metric thresholds and anti-flapping settings for alerts.
 type MetricsAlertConf struct {
-	Enabled          bool    `mapstructure:"enabled" json:"enabled"`
-	CPUThreshold     float64 `mapstructure:"cpu_threshold" json:"cpu_threshold"`
-	MemThreshold     float64 `mapstructure:"mem_threshold" json:"mem_threshold"`
-	DiskThreshold    float64 `mapstructure:"disk_threshold" json:"disk_threshold"`
-	InodeThreshold   float64 `mapstructure:"inode_threshold" json:"inode_threshold"`
-	ConsecutiveCount int     `mapstructure:"consecutive_count" json:"consecutive_count"`
+	Enabled                  bool    `mapstructure:"enabled" json:"enabled"`
+	CPUThreshold             float64 `mapstructure:"cpu_threshold" json:"cpu_threshold"`
+	MemThreshold             float64 `mapstructure:"mem_threshold" json:"mem_threshold"`
+	DiskThreshold            float64 `mapstructure:"disk_threshold" json:"disk_threshold"`
+	InodeThreshold           float64 `mapstructure:"inode_threshold" json:"inode_threshold"`
+	ConsecutiveCount         int     `mapstructure:"consecutive_count" json:"consecutive_count"`
+	HysteresisPercent        float64 `mapstructure:"hysteresis_percent" json:"hysteresis_percent"`
+	RecoveryConsecutiveCount int     `mapstructure:"recovery_consecutive_count" json:"recovery_consecutive_count"`
+	OOMAlertEnabled          bool    `mapstructure:"oom_alert_enabled" json:"oom_alert_enabled"`
 }
 
 // AlertConf defines notification channels.
@@ -145,12 +148,15 @@ func defaultServerConf() ServerConf {
 			RetentionDays: 7,
 		},
 		MetricsAlert: MetricsAlertConf{
-			Enabled:          true,
-			CPUThreshold:     90,
-			MemThreshold:     90,
-			DiskThreshold:    90,
-			InodeThreshold:   90,
-			ConsecutiveCount: 3,
+			Enabled:                  true,
+			CPUThreshold:             90,
+			MemThreshold:             90,
+			DiskThreshold:            90,
+			InodeThreshold:           90,
+			ConsecutiveCount:         3,
+			HysteresisPercent:        5,
+			RecoveryConsecutiveCount: 3,
+			OOMAlertEnabled:          true,
 		},
 		Alert: AlertConf{
 			SuppressSeconds: 300,
@@ -282,6 +288,12 @@ func LoadServerConfig(opts ServerLoadOptions) (*ServerConf, error) {
 	if cfg.MetricsAlert.ConsecutiveCount <= 0 {
 		cfg.MetricsAlert.ConsecutiveCount = 3
 	}
+	if cfg.MetricsAlert.HysteresisPercent < 0 {
+		cfg.MetricsAlert.HysteresisPercent = 0
+	}
+	if cfg.MetricsAlert.RecoveryConsecutiveCount <= 0 {
+		cfg.MetricsAlert.RecoveryConsecutiveCount = 3
+	}
 	if cfg.AI.TimeoutSec <= 0 {
 		cfg.AI.TimeoutSec = 45
 	}
@@ -326,6 +338,9 @@ func bindServerDefaults(v *viper.Viper, cfg ServerConf) {
 	v.SetDefault("metrics_alert.disk_threshold", cfg.MetricsAlert.DiskThreshold)
 	v.SetDefault("metrics_alert.inode_threshold", cfg.MetricsAlert.InodeThreshold)
 	v.SetDefault("metrics_alert.consecutive_count", cfg.MetricsAlert.ConsecutiveCount)
+	v.SetDefault("metrics_alert.hysteresis_percent", cfg.MetricsAlert.HysteresisPercent)
+	v.SetDefault("metrics_alert.recovery_consecutive_count", cfg.MetricsAlert.RecoveryConsecutiveCount)
+	v.SetDefault("metrics_alert.oom_alert_enabled", cfg.MetricsAlert.OOMAlertEnabled)
 	v.SetDefault("alert.enabled", cfg.Alert.Enabled)
 	v.SetDefault("alert.webhook_url", cfg.Alert.WebhookURL)
 	v.SetDefault("alert.dingtalk_api", cfg.Alert.DingTalkAPI)

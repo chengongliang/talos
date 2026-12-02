@@ -116,3 +116,88 @@ func TestNotifierMailDingTalkAndSuppression(t *testing.T) {
 		t.Fatalf("expected critical badge and AI diagnosis in dingtalk markdown, got: %s", mdText)
 	}
 }
+
+func TestNotifierOrphanRecoverySuppressedAndRuntimeCooldown(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n := New(conf.AlertConf{
+		Enabled:         true,
+		WebhookURL:      srv.URL + "/hook",
+		SuppressSeconds: 300,
+	})
+	ctx := context.Background()
+
+	// 1. Metric alert: warn -> recovery -> suppressed warn -> orphan recovery MUST be dropped.
+	metricWarn := Message{
+		DedupeKey:   "metric:node-1:cpu",
+		IncidentKey: "metric:node-1:cpu",
+		Title:       "[node-1] High CPU",
+		Severity:    "warning",
+	}
+	metricRec := Message{
+		DedupeKey:   "metric:node-1:cpu",
+		IncidentKey: "metric:node-1:cpu",
+		Title:       "[node-1] CPU recovered",
+		Severity:    "recovery",
+	}
+	_ = n.Notify(ctx, metricWarn) // #1 sent (active=true)
+	_ = n.Notify(ctx, metricRec)  // #2 sent (active=false)
+	_ = n.Notify(ctx, metricRec)  // duplicate recovery -> dropped (active=false)
+	_ = n.Notify(ctx, metricWarn) // suppressed by 300s cooldown (active stays false)
+	_ = n.Notify(ctx, metricRec)  // orphan recovery -> MUST be dropped
+
+	// 2. HealEvent with shared IncidentKey across event types.
+	healRestart := Message{
+		DedupeKey:   "heal:node-1:api:RESTARTING",
+		IncidentKey: "heal:node-1:api",
+		Title:       "restarting",
+		Severity:    "warning",
+	}
+	healRec := Message{
+		DedupeKey:   "heal:node-1:api:RECOVERED",
+		IncidentKey: "heal:node-1:api",
+		Title:       "recovered",
+		Severity:    "recovery",
+	}
+	_ = n.Notify(ctx, healRestart) // #3 sent
+	_ = n.Notify(ctx, healRec)     // #4 sent
+	_ = n.Notify(ctx, healRestart) // suppressed by 300s cooldown
+	_ = n.Notify(ctx, healRec)     // orphan recovery -> MUST be dropped
+
+	// 3. Test alert with empty DedupeKey/IncidentKey and recovery severity always sends.
+	_ = n.Notify(ctx, Message{
+		Title:    "test alert",
+		Severity: "recovery",
+	}) // #5 sent
+
+	// 4. Runtime suppress_seconds = 0 allows immediate re-delivery, and ClearIncidentPrefix suppresses subsequent recovery.
+	n.SetSuppressSeconds(0)
+	if n.SuppressSeconds() != 0 {
+		t.Fatalf("expected SuppressSeconds=0, got %d", n.SuppressSeconds())
+	}
+	_ = n.Notify(ctx, metricWarn) // #6 sent (active=true)
+	n.ClearIncidentPrefix("metric:node-1:")
+	_ = n.Notify(ctx, metricRec) // cleared -> dropped
+
+	mu.Lock()
+	gotCount := len(received)
+	mu.Unlock()
+	if gotCount != 6 {
+		t.Fatalf("expected exactly 6 delivered notifications, got %d: %+v", gotCount, received)
+	}
+}

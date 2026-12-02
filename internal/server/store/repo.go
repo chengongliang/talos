@@ -100,6 +100,7 @@ func Open(cfg conf.DatabaseConf) (*Repo, error) {
 		&HealEvent{},
 		&TaskExecution{},
 		&AuditLog{},
+		&SystemSetting{},
 	); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
@@ -131,6 +132,9 @@ func (r *Repo) UpsertNodeRegistration(ctx context.Context, node *Node) error {
 	now := tz.Now()
 	node.Online = true
 	node.LastSeenAt = now
+	if node.MetricsAlertEnabled == nil {
+		node.MetricsAlertEnabled = BoolPtr(true)
+	}
 	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
@@ -158,6 +162,28 @@ func (r *Repo) UpdateNodeHeartbeat(ctx context.Context, nodeID string, metricsJS
 // SetNodeMaintainMode updates persisted maintenance state on a node.
 func (r *Repo) SetNodeMaintainMode(ctx context.Context, nodeID string, maintain bool) error {
 	return r.db.WithContext(ctx).Model(&Node{}).Where("id = ?", nodeID).Update("maintain_mode", maintain).Error
+}
+
+// SetNodeMetricsAlertEnabled updates persisted host metric alerting state on a node (online or offline).
+func (r *Repo) SetNodeMetricsAlertEnabled(ctx context.Context, nodeID string, enabled bool) (*Node, error) {
+	var existing Node
+	if err := r.db.WithContext(ctx).Where("id = ?", nodeID).First(&existing).Error; err != nil {
+		return nil, err
+	}
+	if err := r.db.WithContext(ctx).Model(&Node{}).Where("id = ?", nodeID).Updates(map[string]any{
+		"metrics_alert_enabled": enabled,
+		"updated_at":            tz.Now(),
+	}).Error; err != nil {
+		return nil, err
+	}
+	return r.GetNode(ctx, nodeID)
+}
+
+// ListMetricsAlertDisabledNodeIDs returns node IDs that have host metric alerting disabled.
+func (r *Repo) ListMetricsAlertDisabledNodeIDs(ctx context.Context) ([]string, error) {
+	var ids []string
+	err := r.db.WithContext(ctx).Model(&Node{}).Where("metrics_alert_enabled = ?", false).Pluck("id", &ids).Error
+	return ids, err
 }
 
 // MarkStaleNodesOffline sets online=false for nodes whose last_seen_at exceeds cutoff and returns affected IDs.
@@ -613,6 +639,33 @@ func (r *Repo) ListAuditLogs(ctx context.Context, source string, page, pageSize 
 	return list, total, nil
 }
 
+// GetSystemSetting fetches a persisted runtime setting by key.
+func (r *Repo) GetSystemSetting(ctx context.Context, key string) (*SystemSetting, error) {
+	var s SystemSetting
+	if err := r.db.WithContext(ctx).Where("setting_key = ?", key).First(&s).Error; err != nil {
+		return nil, err
+	}
+	s.UpdatedAt = tz.InUTC8(s.UpdatedAt)
+	return &s, nil
+}
+
+// SaveSystemSetting upserts a persisted runtime setting.
+func (r *Repo) SaveSystemSetting(ctx context.Context, setting *SystemSetting) error {
+	if setting == nil || strings.TrimSpace(setting.Key) == "" {
+		return fmt.Errorf("system setting key is required")
+	}
+	setting.UpdatedAt = tz.Now()
+	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "setting_key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value_json", "updated_by", "updated_at"}),
+	}).Create(setting).Error
+}
+
+// DeleteSystemSetting deletes a persisted runtime setting override (no error if absent).
+func (r *Repo) DeleteSystemSetting(ctx context.Context, key string) error {
+	return r.db.WithContext(ctx).Where("setting_key = ?", key).Delete(&SystemSetting{}).Error
+}
+
 // IsNotFound reports whether an error is a record-not-found error.
 func IsNotFound(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound)
@@ -634,6 +687,9 @@ func applyPagination(q *gorm.DB, page, pageSize int) *gorm.DB {
 func normalizeNode(n *Node) {
 	if n == nil {
 		return
+	}
+	if n.MetricsAlertEnabled == nil {
+		n.MetricsAlertEnabled = BoolPtr(true)
 	}
 	n.LastSeenAt = tz.InUTC8(n.LastSeenAt)
 	n.CreatedAt = tz.InUTC8(n.CreatedAt)

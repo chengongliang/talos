@@ -221,17 +221,18 @@ func (t *Toolset) handleListNodes(ctx context.Context, _, _ string, rawArgs json
 		return nil, err
 	}
 	type nodeSummary struct {
-		ID            string         `json:"id"`
-		Hostname      string         `json:"hostname"`
-		PrimaryIP     string         `json:"primary_ip"`
-		Platform      string         `json:"platform"`
-		CPUCores      int32          `json:"cpu_cores"`
-		MemTotalBytes uint64         `json:"mem_total_bytes"`
-		Online        bool           `json:"online"`
-		MaintainMode  bool           `json:"maintain_mode"`
-		LastSeenAt    time.Time      `json:"last_seen_at"`
-		Labels        map[string]any `json:"labels,omitempty"`
-		LatestMetrics map[string]any `json:"latest_metrics,omitempty"`
+		ID                  string         `json:"id"`
+		Hostname            string         `json:"hostname"`
+		PrimaryIP           string         `json:"primary_ip"`
+		Platform            string         `json:"platform"`
+		CPUCores            int32          `json:"cpu_cores"`
+		MemTotalBytes       uint64         `json:"mem_total_bytes"`
+		Online              bool           `json:"online"`
+		MaintainMode        bool           `json:"maintain_mode"`
+		MetricsAlertEnabled bool           `json:"metrics_alert_enabled"`
+		LastSeenAt          time.Time      `json:"last_seen_at"`
+		Labels              map[string]any `json:"labels,omitempty"`
+		LatestMetrics       map[string]any `json:"latest_metrics,omitempty"`
 	}
 	items := make([]nodeSummary, 0, len(nodes))
 	for _, n := range nodes {
@@ -239,17 +240,18 @@ func (t *Toolset) handleListNodes(ctx context.Context, _, _ string, rawArgs json
 		_ = json.Unmarshal([]byte(n.LabelsJSON), &lbls)
 		_ = json.Unmarshal([]byte(n.LastMetricsJSON), &met)
 		items = append(items, nodeSummary{
-			ID:            n.ID,
-			Hostname:      n.Hostname,
-			PrimaryIP:     n.PrimaryIP,
-			Platform:      n.Platform,
-			CPUCores:      n.CPUCores,
-			MemTotalBytes: n.MemTotalBytes,
-			Online:        n.Online && t.backend.IsNodeOnline(n.ID),
-			MaintainMode:  n.MaintainMode,
-			LastSeenAt:    n.LastSeenAt,
-			Labels:        lbls,
-			LatestMetrics: met,
+			ID:                  n.ID,
+			Hostname:            n.Hostname,
+			PrimaryIP:           n.PrimaryIP,
+			Platform:            n.Platform,
+			CPUCores:            n.CPUCores,
+			MemTotalBytes:       n.MemTotalBytes,
+			Online:              n.Online && t.backend.IsNodeOnline(n.ID),
+			MaintainMode:        n.MaintainMode,
+			MetricsAlertEnabled: n.IsMetricsAlertEnabled(),
+			LastSeenAt:          n.LastSeenAt,
+			Labels:              lbls,
+			LatestMetrics:       met,
 		})
 	}
 	return map[string]any{
@@ -289,24 +291,25 @@ func (t *Toolset) handleGetNodeDetail(ctx context.Context, _, _ string, rawArgs 
 
 	return map[string]any{
 		"node": map[string]any{
-			"id":              node.ID,
-			"hostname":        node.Hostname,
-			"primary_ip":      node.PrimaryIP,
-			"os":              node.OS,
-			"platform":        node.Platform,
-			"arch":            node.Arch,
-			"kernel_version":  node.KernelVersion,
-			"cpu_model":       node.CPUModel,
-			"cpu_cores":       node.CPUCores,
-			"mem_total_bytes": node.MemTotalBytes,
-			"online":          node.Online && t.backend.IsNodeOnline(node.ID),
-			"maintain_mode":   node.MaintainMode,
-			"agent_version":   node.AgentVersion,
-			"last_seen_at":    node.LastSeenAt,
-			"labels":          labels,
-			"disks":           disks,
-			"listening_ports": ports,
-			"latest_metrics":  latest,
+			"id":                    node.ID,
+			"hostname":              node.Hostname,
+			"primary_ip":            node.PrimaryIP,
+			"os":                    node.OS,
+			"platform":              node.Platform,
+			"arch":                  node.Arch,
+			"kernel_version":        node.KernelVersion,
+			"cpu_model":             node.CPUModel,
+			"cpu_cores":             node.CPUCores,
+			"mem_total_bytes":       node.MemTotalBytes,
+			"online":                node.Online && t.backend.IsNodeOnline(node.ID),
+			"maintain_mode":         node.MaintainMode,
+			"metrics_alert_enabled": node.IsMetricsAlertEnabled(),
+			"agent_version":         node.AgentVersion,
+			"last_seen_at":          node.LastSeenAt,
+			"labels":                labels,
+			"disks":                 disks,
+			"listening_ports":       ports,
+			"latest_metrics":        latest,
 		},
 		"recent_metrics": history,
 	}, nil

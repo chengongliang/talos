@@ -25,6 +25,9 @@ mem_threshold = 90
 disk_threshold = 90
 inode_threshold = 90
 consecutive_count = 3
+hysteresis_percent = 5
+recovery_consecutive_count = 3
+oom_alert_enabled = true
 
 [alert]
 enabled = false

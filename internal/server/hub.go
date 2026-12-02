@@ -61,15 +61,17 @@ type taskStreamState struct {
 	subs       map[chan TaskChunkEvent]struct{}
 }
 
+type singleMetricState struct {
+	breachCount   int
+	recoveryCount int
+	alerted       bool
+}
+
 type metricThresholdState struct {
-	cpuBreach   int
-	cpuAlerted  bool
-	memBreach   int
-	memAlerted  bool
-	diskBreach  int
-	diskAlerted bool
-	inodeBreach int
-	inodeAlert  bool
+	cpu   singleMetricState
+	mem   singleMetricState
+	disk  singleMetricState
+	inode singleMetricState
 }
 
 // SessionHub manages live gRPC Agent streams, SSE fanout subscriptions, sync requests, and metric alerts.
@@ -96,24 +98,107 @@ type SessionHub struct {
 	eventsMu  sync.Mutex
 	eventSubs map[chan GlobalEvent]struct{}
 
+	settingsMu            sync.RWMutex
+	metricsAlertCfg       store.MetricsAlertSettings
+	metricsAlertSource    string
+	metricsAlertUpdatedBy string
+	metricsAlertUpdatedAt time.Time
+	nodeAlertDisabled     map[string]bool
+
 	alertMu     sync.Mutex
 	metricState map[string]*metricThresholdState
 	healState   map[string]string
 }
 
+func defaultMetricsAlertSettings(cfg *conf.ServerConf) store.MetricsAlertSettings {
+	s := store.MetricsAlertSettings{
+		Enabled:                  true,
+		CPUThreshold:             90,
+		MemThreshold:             90,
+		DiskThreshold:            90,
+		InodeThreshold:           90,
+		ConsecutiveCount:         3,
+		HysteresisPercent:        5,
+		RecoveryConsecutiveCount: 3,
+		SuppressSeconds:          300,
+		OOMAlertEnabled:          true,
+	}
+	if cfg == nil {
+		return s
+	}
+	s.Enabled = cfg.MetricsAlert.Enabled
+	s.CPUThreshold = cfg.MetricsAlert.CPUThreshold
+	s.MemThreshold = cfg.MetricsAlert.MemThreshold
+	s.DiskThreshold = cfg.MetricsAlert.DiskThreshold
+	s.InodeThreshold = cfg.MetricsAlert.InodeThreshold
+	if cfg.MetricsAlert.ConsecutiveCount > 0 {
+		s.ConsecutiveCount = cfg.MetricsAlert.ConsecutiveCount
+	}
+	if cfg.MetricsAlert.HysteresisPercent >= 0 {
+		s.HysteresisPercent = cfg.MetricsAlert.HysteresisPercent
+	}
+	if cfg.MetricsAlert.RecoveryConsecutiveCount > 0 {
+		s.RecoveryConsecutiveCount = cfg.MetricsAlert.RecoveryConsecutiveCount
+	}
+	s.OOMAlertEnabled = cfg.MetricsAlert.OOMAlertEnabled
+	if cfg.Alert.SuppressSeconds >= 0 {
+		s.SuppressSeconds = cfg.Alert.SuppressSeconds
+	}
+	return s
+}
+
 // NewSessionHub initializes the central control plane hub.
 func NewSessionHub(cfg *conf.ServerConf, repo *store.Repo, guard *executor.CommandGuard, n *notifier.Notifier) *SessionHub {
-	return &SessionHub{
-		cfg:         cfg,
-		repo:        repo,
-		guard:       guard,
-		notifier:    n,
-		sessions:    make(map[string]*agentSession),
-		pendingReqs: make(map[string]chan any),
-		taskStreams: make(map[string]*taskStreamState),
-		eventSubs:   make(map[chan GlobalEvent]struct{}),
-		metricState: make(map[string]*metricThresholdState),
-		healState:   make(map[string]string),
+	h := &SessionHub{
+		cfg:                cfg,
+		repo:               repo,
+		guard:              guard,
+		notifier:           n,
+		sessions:           make(map[string]*agentSession),
+		pendingReqs:        make(map[string]chan any),
+		taskStreams:        make(map[string]*taskStreamState),
+		eventSubs:          make(map[chan GlobalEvent]struct{}),
+		metricsAlertCfg:    defaultMetricsAlertSettings(cfg),
+		metricsAlertSource: "config",
+		nodeAlertDisabled:  make(map[string]bool),
+		metricState:        make(map[string]*metricThresholdState),
+		healState:          make(map[string]string),
+	}
+	h.loadPersistedRuntimeState()
+	return h
+}
+
+func (h *SessionHub) loadPersistedRuntimeState() {
+	if h.repo != nil {
+		ctx := context.Background()
+		if rec, err := h.repo.GetSystemSetting(ctx, store.SettingKeyMetricsAlert); err == nil && rec != nil {
+			eff := defaultMetricsAlertSettings(h.cfg)
+			if err := json.Unmarshal([]byte(rec.ValueJSON), &eff); err == nil {
+				if err := store.ValidateMetricsAlertSettings(eff); err == nil {
+					h.metricsAlertCfg = eff
+					h.metricsAlertSource = "db"
+					h.metricsAlertUpdatedBy = rec.UpdatedBy
+					h.metricsAlertUpdatedAt = rec.UpdatedAt
+				} else {
+					log.Printf("[hub] ignoring invalid persisted metrics_alert settings: %v", err)
+				}
+			} else {
+				log.Printf("[hub] decode persisted metrics_alert settings failed: %v", err)
+			}
+		} else if err != nil && !store.IsNotFound(err) {
+			log.Printf("[hub] load persisted metrics_alert settings failed: %v", err)
+		}
+
+		if disabledIDs, err := h.repo.ListMetricsAlertDisabledNodeIDs(ctx); err == nil {
+			for _, id := range disabledIDs {
+				h.nodeAlertDisabled[id] = true
+			}
+		} else {
+			log.Printf("[hub] load disabled metrics alert nodes failed: %v", err)
+		}
+	}
+	if h.notifier != nil {
+		h.notifier.SetSuppressSeconds(h.metricsAlertCfg.SuppressSeconds)
 	}
 }
 
@@ -265,6 +350,14 @@ func (h *SessionHub) registerSession(ctx context.Context, sess *agentSession, re
 	}
 	if err := h.repo.UpsertNodeRegistration(ctx, node); err != nil {
 		log.Printf("[hub] failed to save node %s: %v", reg.GetNodeId(), err)
+	} else if persisted, getErr := h.repo.GetNode(ctx, sess.nodeID); getErr == nil && persisted != nil {
+		h.settingsMu.Lock()
+		if !persisted.IsMetricsAlertEnabled() {
+			h.nodeAlertDisabled[sess.nodeID] = true
+		} else {
+			delete(h.nodeAlertDisabled, sess.nodeID)
+		}
+		h.settingsMu.Unlock()
 	}
 
 	h.sessMu.Lock()
@@ -368,19 +461,302 @@ func (h *SessionHub) handleMetricsReport(ctx context.Context, nodeID string, rep
 	h.evaluateMetricAlerts(ctx, nodeID, metric)
 }
 
+func (h *SessionHub) effectiveMetricsAlertForNode(nodeID string) (store.MetricsAlertSettings, bool) {
+	h.settingsMu.RLock()
+	cfg := h.metricsAlertCfg
+	disabled := h.nodeAlertDisabled[nodeID]
+	h.settingsMu.RUnlock()
+	return cfg, disabled
+}
+
+// GetMetricsAlertSettings returns the current effective runtime host metrics alert configuration.
+func (h *SessionHub) GetMetricsAlertSettings() store.MetricsAlertSettingsResponse {
+	h.settingsMu.RLock()
+	resp := store.MetricsAlertSettingsResponse{
+		MetricsAlertSettings: h.metricsAlertCfg,
+		Source:               h.metricsAlertSource,
+		UpdatedBy:            h.metricsAlertUpdatedBy,
+	}
+	if !h.metricsAlertUpdatedAt.IsZero() {
+		resp.UpdatedAt = tz.InUTC8(h.metricsAlertUpdatedAt).Format(time.RFC3339)
+	}
+	h.settingsMu.RUnlock()
+	return resp
+}
+
+// UpdateMetricsAlertSettings validates, persists, and hot-applies runtime host metrics alert settings.
+func (h *SessionHub) UpdateMetricsAlertSettings(ctx context.Context, settings store.MetricsAlertSettings, actor, source string) (store.MetricsAlertSettingsResponse, error) {
+	if err := store.ValidateMetricsAlertSettings(settings); err != nil {
+		return store.MetricsAlertSettingsResponse{}, err
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return store.MetricsAlertSettingsResponse{}, err
+	}
+	rec := &store.SystemSetting{
+		Key:       store.SettingKeyMetricsAlert,
+		ValueJSON: string(raw),
+		UpdatedBy: actor,
+	}
+	if h.repo != nil {
+		if err := h.repo.SaveSystemSetting(ctx, rec); err != nil {
+			return store.MetricsAlertSettingsResponse{}, err
+		}
+	} else {
+		rec.UpdatedAt = tz.Now()
+	}
+
+	h.settingsMu.Lock()
+	h.metricsAlertCfg = settings
+	h.metricsAlertSource = "db"
+	h.metricsAlertUpdatedBy = actor
+	h.metricsAlertUpdatedAt = rec.UpdatedAt
+	h.settingsMu.Unlock()
+
+	h.applyMetricsAlertRuntimeSideEffects(settings)
+
+	if h.repo != nil {
+		_ = h.repo.CreateAuditLog(ctx, &store.AuditLog{
+			Source:  source,
+			Actor:   actor,
+			Action:  "update_metrics_alert_settings",
+			Target:  store.SettingKeyMetricsAlert,
+			Detail:  string(raw),
+			Allowed: true,
+		})
+	}
+
+	resp := h.GetMetricsAlertSettings()
+	h.publishGlobalEvent(GlobalEvent{
+		Type:        "settings.metrics_alert_updated",
+		Title:       "Host metrics alert settings updated",
+		Detail:      fmt.Sprintf("enabled=%t cpu=%.1f%% mem=%.1f%% disk=%.1f%% inode=%.1f%% consecutive=%d hysteresis=%.1f%% recovery=%d suppress=%ds oom=%t", settings.Enabled, settings.CPUThreshold, settings.MemThreshold, settings.DiskThreshold, settings.InodeThreshold, settings.ConsecutiveCount, settings.HysteresisPercent, settings.RecoveryConsecutiveCount, settings.SuppressSeconds, settings.OOMAlertEnabled),
+		Severity:    "info",
+		TimestampMs: time.Now().UnixMilli(),
+		Data:        resp,
+	})
+	return resp, nil
+}
+
+// ResetMetricsAlertSettings removes the persisted DB override and restores baseline config defaults.
+func (h *SessionHub) ResetMetricsAlertSettings(ctx context.Context, actor, source string) (store.MetricsAlertSettingsResponse, error) {
+	if h.repo != nil {
+		if err := h.repo.DeleteSystemSetting(ctx, store.SettingKeyMetricsAlert); err != nil {
+			return store.MetricsAlertSettingsResponse{}, err
+		}
+	}
+	defaults := defaultMetricsAlertSettings(h.cfg)
+	h.settingsMu.Lock()
+	h.metricsAlertCfg = defaults
+	h.metricsAlertSource = "config"
+	h.metricsAlertUpdatedBy = ""
+	h.metricsAlertUpdatedAt = time.Time{}
+	h.settingsMu.Unlock()
+
+	h.applyMetricsAlertRuntimeSideEffects(defaults)
+
+	raw, _ := json.Marshal(defaults)
+	if h.repo != nil {
+		_ = h.repo.CreateAuditLog(ctx, &store.AuditLog{
+			Source:  source,
+			Actor:   actor,
+			Action:  "reset_metrics_alert_settings",
+			Target:  store.SettingKeyMetricsAlert,
+			Detail:  string(raw),
+			Allowed: true,
+		})
+	}
+
+	resp := h.GetMetricsAlertSettings()
+	h.publishGlobalEvent(GlobalEvent{
+		Type:        "settings.metrics_alert_updated",
+		Title:       "Host metrics alert settings reset to config defaults",
+		Detail:      fmt.Sprintf("source=config enabled=%t suppress=%ds", defaults.Enabled, defaults.SuppressSeconds),
+		Severity:    "info",
+		TimestampMs: time.Now().UnixMilli(),
+		Data:        resp,
+	})
+	return resp, nil
+}
+
+func (h *SessionHub) applyMetricsAlertRuntimeSideEffects(settings store.MetricsAlertSettings) {
+	if h.notifier != nil {
+		h.notifier.SetSuppressSeconds(settings.SuppressSeconds)
+	}
+	h.alertMu.Lock()
+	if !settings.Enabled {
+		h.metricState = make(map[string]*metricThresholdState)
+	} else {
+		for _, st := range h.metricState {
+			if settings.CPUThreshold <= 0 {
+				st.cpu = singleMetricState{}
+			} else {
+				st.cpu.breachCount = 0
+				st.cpu.recoveryCount = 0
+			}
+			if settings.MemThreshold <= 0 {
+				st.mem = singleMetricState{}
+			} else {
+				st.mem.breachCount = 0
+				st.mem.recoveryCount = 0
+			}
+			if settings.DiskThreshold <= 0 {
+				st.disk = singleMetricState{}
+			} else {
+				st.disk.breachCount = 0
+				st.disk.recoveryCount = 0
+			}
+			if settings.InodeThreshold <= 0 {
+				st.inode = singleMetricState{}
+			} else {
+				st.inode.breachCount = 0
+				st.inode.recoveryCount = 0
+			}
+		}
+	}
+	h.alertMu.Unlock()
+
+	if h.notifier != nil {
+		if !settings.Enabled {
+			h.notifier.ClearIncidentPrefix("metric:")
+		} else {
+			if settings.CPUThreshold <= 0 {
+				h.notifier.ClearIncidentMatching("metric:", ":cpu")
+			}
+			if settings.MemThreshold <= 0 {
+				h.notifier.ClearIncidentMatching("metric:", ":mem")
+			}
+			if settings.DiskThreshold <= 0 {
+				h.notifier.ClearIncidentMatching("metric:", ":disk")
+			}
+			if settings.InodeThreshold <= 0 {
+				h.notifier.ClearIncidentMatching("metric:", ":inode")
+			}
+		}
+	}
+}
+
+// SetNodeMetricsAlertEnabled toggles per-node host metric alerting (works for both online and offline nodes).
+func (h *SessionHub) SetNodeMetricsAlertEnabled(ctx context.Context, nodeID string, enabled bool, actor, source string) (*store.Node, error) {
+	if h.repo == nil {
+		return nil, fmt.Errorf("repository is not initialized")
+	}
+	node, err := h.repo.SetNodeMetricsAlertEnabled(ctx, nodeID, enabled)
+	if err != nil {
+		return nil, err
+	}
+
+	h.settingsMu.Lock()
+	if !enabled {
+		h.nodeAlertDisabled[nodeID] = true
+	} else {
+		delete(h.nodeAlertDisabled, nodeID)
+	}
+	h.settingsMu.Unlock()
+
+	if !enabled {
+		h.alertMu.Lock()
+		delete(h.metricState, nodeID)
+		h.alertMu.Unlock()
+		if h.notifier != nil {
+			h.notifier.ClearIncidentPrefix("metric:" + nodeID + ":")
+		}
+	}
+
+	detail, _ := json.Marshal(map[string]any{
+		"node_id":               nodeID,
+		"metrics_alert_enabled": enabled,
+	})
+	_ = h.repo.CreateAuditLog(ctx, &store.AuditLog{
+		Source:  source,
+		Actor:   actor,
+		Action:  "toggle_node_metrics_alert",
+		Target:  nodeID,
+		Detail:  string(detail),
+		Allowed: true,
+	})
+
+	stateLabel := "enabled"
+	if !enabled {
+		stateLabel = "disabled"
+	}
+	h.publishGlobalEvent(GlobalEvent{
+		Type:        "node.metrics_alert_toggled",
+		NodeID:      nodeID,
+		Title:       fmt.Sprintf("Node %s host metrics alerting %s", formatNodeLabel(nodeID, node), stateLabel),
+		Detail:      fmt.Sprintf("node_id=%s metrics_alert_enabled=%t", nodeID, enabled),
+		Severity:    "info",
+		TimestampMs: time.Now().UnixMilli(),
+		Data: map[string]any{
+			"node_id":               nodeID,
+			"metrics_alert_enabled": enabled,
+		},
+	})
+	return node, nil
+}
+
+func evalSingleMetric(val, threshold, hysteresis float64, breachNeed, recoveryNeed int, s *singleMetricState) (trigger bool, recover bool, cleared bool) {
+	if threshold <= 0 {
+		wasAlerted := s.alerted
+		*s = singleMetricState{}
+		return false, false, wasAlerted
+	}
+	if !s.alerted {
+		if val >= threshold {
+			s.breachCount++
+			s.recoveryCount = 0
+			if s.breachCount >= breachNeed {
+				s.alerted = true
+				s.breachCount = 0
+				s.recoveryCount = 0
+				return true, false, false
+			}
+		} else {
+			s.breachCount = 0
+		}
+		return false, false, false
+	}
+
+	recoverThreshold := threshold - hysteresis
+	if recoverThreshold < 0 {
+		recoverThreshold = 0
+	}
+	if val <= recoverThreshold {
+		s.recoveryCount++
+		if s.recoveryCount >= recoveryNeed {
+			s.alerted = false
+			s.breachCount = 0
+			s.recoveryCount = 0
+			return false, true, false
+		}
+	} else {
+		s.recoveryCount = 0
+	}
+	return false, false, false
+}
+
 func (h *SessionHub) evaluateMetricAlerts(ctx context.Context, nodeID string, m *store.NodeMetric) {
-	if !h.cfg.MetricsAlert.Enabled {
+	cfg, nodeDisabled := h.effectiveMetricsAlertForNode(nodeID)
+	if !cfg.Enabled || nodeDisabled {
 		return
 	}
 
-	if m.OOMKillDelta > 0 {
+	if cfg.OOMAlertEnabled && m.OOMKillDelta > 0 {
 		title := fmt.Sprintf("[%s] Kernel OOM Killer detected (%d killed)", nodeID, m.OOMKillDelta)
 		h.emitMetricAlert(ctx, nodeID, "oom", title, "critical")
 	}
 
-	need := h.cfg.MetricsAlert.ConsecutiveCount
+	need := cfg.ConsecutiveCount
 	if need <= 0 {
 		need = 3
+	}
+	recNeed := cfg.RecoveryConsecutiveCount
+	if recNeed <= 0 {
+		recNeed = 3
+	}
+	hyst := cfg.HysteresisPercent
+	if hyst < 0 {
+		hyst = 0
 	}
 
 	h.alertMu.Lock()
@@ -390,49 +766,44 @@ func (h *SessionHub) evaluateMetricAlerts(ctx context.Context, nodeID string, m 
 		h.metricState[nodeID] = st
 	}
 
-	checkOne := func(val, threshold float64, breach *int, alerted *bool, label string) (trigger bool, recover bool) {
-		if threshold <= 0 {
-			return false, false
-		}
-		if val >= threshold {
-			*breach++
-			if *breach >= need && !*alerted {
-				*alerted = true
-				return true, false
-			}
-		} else {
-			*breach = 0
-			if *alerted {
-				*alerted = false
-				return false, true
-			}
-		}
-		return false, false
-	}
-
-	cpuTrig, cpuRec := checkOne(m.CPUPercent, h.cfg.MetricsAlert.CPUThreshold, &st.cpuBreach, &st.cpuAlerted, "CPU")
-	memTrig, memRec := checkOne(m.MemPercent, h.cfg.MetricsAlert.MemThreshold, &st.memBreach, &st.memAlerted, "Memory")
-	diskTrig, diskRec := checkOne(m.MaxDiskPercent, h.cfg.MetricsAlert.DiskThreshold, &st.diskBreach, &st.diskAlerted, "Disk")
-	inodeTrig, inodeRec := checkOne(m.MaxInodePercent, h.cfg.MetricsAlert.InodeThreshold, &st.inodeBreach, &st.inodeAlert, "Inode")
+	cpuTrig, cpuRec, cpuCleared := evalSingleMetric(m.CPUPercent, cfg.CPUThreshold, hyst, need, recNeed, &st.cpu)
+	memTrig, memRec, memCleared := evalSingleMetric(m.MemPercent, cfg.MemThreshold, hyst, need, recNeed, &st.mem)
+	diskTrig, diskRec, diskCleared := evalSingleMetric(m.MaxDiskPercent, cfg.DiskThreshold, hyst, need, recNeed, &st.disk)
+	inodeTrig, inodeRec, inodeCleared := evalSingleMetric(m.MaxInodePercent, cfg.InodeThreshold, hyst, need, recNeed, &st.inode)
 	h.alertMu.Unlock()
 
+	if h.notifier != nil {
+		if cpuCleared {
+			h.notifier.ClearIncident(fmt.Sprintf("metric:%s:cpu", nodeID))
+		}
+		if memCleared {
+			h.notifier.ClearIncident(fmt.Sprintf("metric:%s:mem", nodeID))
+		}
+		if diskCleared {
+			h.notifier.ClearIncident(fmt.Sprintf("metric:%s:disk", nodeID))
+		}
+		if inodeCleared {
+			h.notifier.ClearIncident(fmt.Sprintf("metric:%s:inode", nodeID))
+		}
+	}
+
 	if cpuTrig {
-		h.emitMetricAlert(ctx, nodeID, "cpu", fmt.Sprintf("[%s] High CPU usage: %.2f%% (>= %.1f%%)", nodeID, m.CPUPercent, h.cfg.MetricsAlert.CPUThreshold), "warning")
+		h.emitMetricAlert(ctx, nodeID, "cpu", fmt.Sprintf("[%s] High CPU usage: %.2f%% (>= %.1f%%)", nodeID, m.CPUPercent, cfg.CPUThreshold), "warning")
 	} else if cpuRec {
 		h.emitMetricAlert(ctx, nodeID, "cpu", fmt.Sprintf("[%s] CPU usage recovered: %.2f%%", nodeID, m.CPUPercent), "recovery")
 	}
 	if memTrig {
-		h.emitMetricAlert(ctx, nodeID, "mem", fmt.Sprintf("[%s] High Memory usage: %.2f%% (>= %.1f%%)", nodeID, m.MemPercent, h.cfg.MetricsAlert.MemThreshold), "warning")
+		h.emitMetricAlert(ctx, nodeID, "mem", fmt.Sprintf("[%s] High Memory usage: %.2f%% (>= %.1f%%)", nodeID, m.MemPercent, cfg.MemThreshold), "warning")
 	} else if memRec {
 		h.emitMetricAlert(ctx, nodeID, "mem", fmt.Sprintf("[%s] Memory usage recovered: %.2f%%", nodeID, m.MemPercent), "recovery")
 	}
 	if diskTrig {
-		h.emitMetricAlert(ctx, nodeID, "disk", fmt.Sprintf("[%s] High Disk usage: %.2f%% (>= %.1f%%)", nodeID, m.MaxDiskPercent, h.cfg.MetricsAlert.DiskThreshold), "warning")
+		h.emitMetricAlert(ctx, nodeID, "disk", fmt.Sprintf("[%s] High Disk usage: %.2f%% (>= %.1f%%)", nodeID, m.MaxDiskPercent, cfg.DiskThreshold), "warning")
 	} else if diskRec {
 		h.emitMetricAlert(ctx, nodeID, "disk", fmt.Sprintf("[%s] Disk usage recovered: %.2f%%", nodeID, m.MaxDiskPercent), "recovery")
 	}
 	if inodeTrig {
-		h.emitMetricAlert(ctx, nodeID, "inode", fmt.Sprintf("[%s] High Inode usage: %.2f%% (>= %.1f%%)", nodeID, m.MaxInodePercent, h.cfg.MetricsAlert.InodeThreshold), "warning")
+		h.emitMetricAlert(ctx, nodeID, "inode", fmt.Sprintf("[%s] High Inode usage: %.2f%% (>= %.1f%%)", nodeID, m.MaxInodePercent, cfg.InodeThreshold), "warning")
 	} else if inodeRec {
 		h.emitMetricAlert(ctx, nodeID, "inode", fmt.Sprintf("[%s] Inode usage recovered: %.2f%%", nodeID, m.MaxInodePercent), "recovery")
 	}
@@ -447,20 +818,30 @@ func (h *SessionHub) emitMetricAlert(ctx context.Context, nodeID, metricKey, tit
 		TimestampMs: time.Now().UnixMilli(),
 	})
 	if h.notifier != nil {
-		go func() {
-			if err := h.notifier.Notify(context.Background(), notifier.Message{
-				DedupeKey: fmt.Sprintf("metric:%s:%s", nodeID, metricKey),
-				Title:     title,
-				Content:   title,
-				Severity:  severity,
-				NodeID:    nodeID,
-				Host:      nodeID,
-				Service:   metricKey,
-				EventType: "METRIC_ALERT",
-			}); err != nil {
-				log.Printf("[alert] metric notify failed (%s/%s): %v", nodeID, metricKey, err)
-			}
-		}()
+		var node *store.Node
+		if h.repo != nil {
+			node, _ = h.repo.GetNode(ctx, nodeID)
+		}
+		hostLabel := formatNodeLabel(nodeID, node)
+		key := fmt.Sprintf("metric:%s:%s", nodeID, metricKey)
+		msg := notifier.Message{
+			DedupeKey:   key,
+			IncidentKey: key,
+			Title:       title,
+			Content:     title,
+			Severity:    severity,
+			NodeID:      nodeID,
+			Host:        hostLabel,
+			Service:     metricKey,
+			EventType:   "METRIC_ALERT",
+		}
+		if h.notifier.Reserve(msg) {
+			go func() {
+				if err := h.notifier.Dispatch(context.Background(), msg); err != nil {
+					log.Printf("[alert] metric notify failed (%s/%s): %v", nodeID, metricKey, err)
+				}
+			}()
+		}
 	}
 }
 
@@ -610,7 +991,23 @@ func (h *SessionHub) handleHealEvent(ctx context.Context, nodeID string, ev *tal
 	h.aiMu.RUnlock()
 	shouldAI := h.cfg.AI.AutoDiagnoseOnAlert && evType != "RECOVERED" && hook != nil
 
-	if shouldAI || h.notifier != nil {
+	msg := notifier.Message{
+		DedupeKey:   fmt.Sprintf("heal:%s:%s:%s", nodeID, ev.GetServiceName(), evType),
+		IncidentKey: fmt.Sprintf("heal:%s:%s", nodeID, ev.GetServiceName()),
+		Title:       title,
+		Content:     content,
+		Severity:    severity,
+		NodeID:      nodeID,
+		Host:        hostLabel,
+		Service:     ev.GetServiceName(),
+		Env:         ev.GetEnv(),
+		Owner:       owner,
+		EventType:   evType,
+		MailTo:      mailTo,
+	}
+	shouldNotify := h.notifier != nil && h.notifier.Reserve(msg)
+
+	if shouldAI || shouldNotify {
 		go func() {
 			var aiDiag string
 			if shouldAI {
@@ -623,21 +1020,9 @@ func (h *SessionHub) handleHealEvent(ctx context.Context, nodeID string, ev *tal
 				case <-time.After(8 * time.Second):
 				}
 			}
-			if h.notifier != nil {
-				if err := h.notifier.Notify(context.Background(), notifier.Message{
-					DedupeKey:   fmt.Sprintf("heal:%s:%s:%s", nodeID, ev.GetServiceName(), evType),
-					Title:       title,
-					Content:     content,
-					Severity:    severity,
-					NodeID:      nodeID,
-					Host:        hostLabel,
-					Service:     ev.GetServiceName(),
-					Env:         ev.GetEnv(),
-					Owner:       owner,
-					EventType:   evType,
-					AIDiagnosis: aiDiag,
-					MailTo:      mailTo,
-				}); err != nil {
+			if shouldNotify {
+				msg.AIDiagnosis = aiDiag
+				if err := h.notifier.Dispatch(context.Background(), msg); err != nil {
 					log.Printf("[alert] notify failed (%s/%s/%s): %v", nodeID, ev.GetServiceName(), evType, err)
 				}
 			}
@@ -819,7 +1204,6 @@ func (h *SessionHub) ClearServiceHealState(nodeIDs []string, serviceNames ...str
 	}
 
 	h.alertMu.Lock()
-	defer h.alertMu.Unlock()
 	if len(resolvedNodes) == 0 {
 		for k := range h.healState {
 			for _, name := range names {
@@ -829,11 +1213,26 @@ func (h *SessionHub) ClearServiceHealState(nodeIDs []string, serviceNames ...str
 				}
 			}
 		}
-		return
+	} else {
+		for nid := range resolvedNodes {
+			for _, name := range names {
+				delete(h.healState, nid+"::"+name)
+			}
+		}
 	}
-	for nid := range resolvedNodes {
-		for _, name := range names {
-			delete(h.healState, nid+"::"+name)
+	h.alertMu.Unlock()
+
+	if h.notifier != nil {
+		if len(resolvedNodes) == 0 {
+			for _, name := range names {
+				h.notifier.ClearIncidentMatching("heal:", ":"+name)
+			}
+		} else {
+			for nid := range resolvedNodes {
+				for _, name := range names {
+					h.notifier.ClearIncident(fmt.Sprintf("heal:%s:%s", nid, name))
+				}
+			}
 		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 // Message represents an alert notification payload.
 type Message struct {
 	DedupeKey   string
+	IncidentKey string // optional logical incident key pairing warning/critical alerts with recovery (falls back to DedupeKey)
 	Title       string
 	Content     string
 	Severity    string // info, warning, critical, recovery
@@ -33,38 +34,127 @@ type Message struct {
 
 // Notifier dispatches notifications to Webhook, DingTalk gateway, and/or Mail API with alert suppression.
 type Notifier struct {
-	cfg      conf.AlertConf
-	client   *http.Client
-	mu       sync.Mutex
-	lastSent map[string]time.Time
+	cfg             conf.AlertConf
+	client          *http.Client
+	mu              sync.Mutex
+	suppressSeconds int
+	lastSent        map[string]time.Time
+	active          map[string]bool
 }
 
 // New creates a Notifier instance.
 func New(cfg conf.AlertConf) *Notifier {
+	suppress := cfg.SuppressSeconds
+	if suppress < 0 {
+		suppress = 0
+	}
 	return &Notifier{
 		cfg: cfg,
 		client: &http.Client{
 			Timeout: 8 * time.Second,
 		},
-		lastSent: make(map[string]time.Time),
+		suppressSeconds: suppress,
+		lastSent:        make(map[string]time.Time),
+		active:          make(map[string]bool),
 	}
 }
 
-// Notify sends a notification unless disabled or suppressed within the cooldown window.
-func (n *Notifier) Notify(ctx context.Context, msg Message) error {
-	if !n.cfg.Enabled {
-		return nil
+// SetSuppressSeconds updates the runtime alert suppression cooldown window in seconds.
+func (n *Notifier) SetSuppressSeconds(sec int) {
+	if sec < 0 {
+		sec = 0
 	}
-	if msg.DedupeKey != "" && n.cfg.SuppressSeconds > 0 && msg.Severity != "recovery" {
-		n.mu.Lock()
-		prev, ok := n.lastSent[msg.DedupeKey]
+	n.mu.Lock()
+	n.suppressSeconds = sec
+	n.mu.Unlock()
+}
+
+// SuppressSeconds returns the current runtime alert suppression cooldown window in seconds.
+func (n *Notifier) SuppressSeconds() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.suppressSeconds
+}
+
+// ClearIncident clears active-alert tracking for an exact incident key.
+func (n *Notifier) ClearIncident(incidentKey string) {
+	key := strings.TrimSpace(incidentKey)
+	if key == "" {
+		return
+	}
+	n.mu.Lock()
+	delete(n.active, key)
+	n.mu.Unlock()
+}
+
+// ClearIncidentPrefix clears active-alert tracking for all incident keys matching prefix.
+func (n *Notifier) ClearIncidentPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	n.mu.Lock()
+	for k := range n.active {
+		if strings.HasPrefix(k, prefix) {
+			delete(n.active, k)
+		}
+	}
+	n.mu.Unlock()
+}
+
+// ClearIncidentSuffix clears active-alert tracking for all incident keys matching prefix and suffix.
+func (n *Notifier) ClearIncidentMatching(prefix, suffix string) {
+	n.mu.Lock()
+	for k := range n.active {
+		if (prefix == "" || strings.HasPrefix(k, prefix)) && (suffix == "" || strings.HasSuffix(k, suffix)) {
+			delete(n.active, k)
+		}
+	}
+	n.mu.Unlock()
+}
+
+// Reserve atomically evaluates alert enablement, cooldown suppression, and active-incident pairing.
+// Returning true reserves delivery (callers should follow up with Dispatch); returning false drops
+// the message (disabled, suppressed within cooldown, or an orphan recovery with no active alert).
+func (n *Notifier) Reserve(msg Message) bool {
+	if !n.cfg.Enabled {
+		return false
+	}
+	incidentKey := strings.TrimSpace(msg.IncidentKey)
+	if incidentKey == "" {
+		incidentKey = strings.TrimSpace(msg.DedupeKey)
+	}
+	isRecovery := strings.EqualFold(strings.TrimSpace(msg.Severity), "recovery")
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if isRecovery {
+		if incidentKey != "" {
+			if !n.active[incidentKey] {
+				return false
+			}
+			delete(n.active, incidentKey)
+		}
+		return true
+	}
+
+	if msg.DedupeKey != "" && n.suppressSeconds > 0 {
 		now := time.Now()
-		if ok && now.Sub(prev) < time.Duration(n.cfg.SuppressSeconds)*time.Second {
-			n.mu.Unlock()
-			return nil
+		if prev, ok := n.lastSent[msg.DedupeKey]; ok && now.Sub(prev) < time.Duration(n.suppressSeconds)*time.Second {
+			return false
 		}
 		n.lastSent[msg.DedupeKey] = now
-		n.mu.Unlock()
+	}
+	if incidentKey != "" {
+		n.active[incidentKey] = true
+	}
+	return true
+}
+
+// Dispatch delivers an already-reserved notification to all configured channels.
+func (n *Notifier) Dispatch(ctx context.Context, msg Message) error {
+	if !n.cfg.Enabled {
+		return nil
 	}
 
 	var errs []string
@@ -93,6 +183,14 @@ func (n *Notifier) Notify(ctx context.Context, msg Message) error {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// Notify sends a notification unless disabled, suppressed within cooldown, or an orphan recovery.
+func (n *Notifier) Notify(ctx context.Context, msg Message) error {
+	if !n.Reserve(msg) {
+		return nil
+	}
+	return n.Dispatch(ctx, msg)
 }
 
 func (n *Notifier) postJSON(ctx context.Context, targetURL string, headers map[string]string, body any) error {

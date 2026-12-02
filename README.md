@@ -178,7 +178,10 @@ cpu_threshold = 90
 mem_threshold = 90
 disk_threshold = 90
 inode_threshold = 90
-consecutive_count = 3      # 连续 N 次采样超阈值触发告警，恢复后发恢复通知
+consecutive_count = 3          # 连续 N 次采样超阈值触发告警
+hysteresis_percent = 5         # 迟滞回差百分比（如阈值 90%、回差 5% 时需降至 <= 85% 才开始计入恢复）
+recovery_consecutive_count = 3 # 连续 M 次采样低于恢复线后发送恢复通知
+oom_alert_enabled = true       # 是否对内核 OOM Killer 事件发送告警
 
 [alert]
 enabled = false
@@ -219,6 +222,7 @@ auto_diagnose_on_alert = false         # true 时故障自愈事件异步生成 
 | `GET /api/v1/nodes/{id}` | 获取节点完整硬件规格、磁盘、监听端口映射与最新负载 |
 | `GET /api/v1/nodes/{id}/metrics` | 查询时序负载趋势（参数 `minutes=60`、`limit=200`） |
 | `POST /api/v1/nodes/{id}/control` | 下发维护模式切换 `maintain_mode`、修改采集间隔、立即巡检或重启指定服务 |
+| `PUT /api/v1/nodes/{id}/metrics-alert` | 启停单节点主机指标告警（`{"enabled": true|false}`，在线/离线节点均支持，实时生效并持久化） |
 | `POST /api/v1/nodes/{id}/logs` | 安全远程读取节点日志尾部 N 行与关键字匹配（拦截敏感文件） |
 | `POST /api/v1/nodes/{id}/files` | 原子分发配置或脚本（支持明文/Base64、SHA256 校验、旧文件备份与 `post_cmd`） |
 
@@ -244,7 +248,8 @@ auto_diagnose_on_alert = false         # true 时故障自愈事件异步生成 
 - `GET /api/v1/tasks` / `GET /api/v1/tasks/{id}`：查询任务列表与执行归档详情
 - `POST /api/v1/tasks/{id}/cancel`：立即发送终止信号清理远程子进程树
 - `GET /api/v1/tasks/{id}/stream`：**SSE 实时流**（推送 `started` / `stdout` / `stderr` / `done`，支持断线后或稍晚接入时的历史 chunk 回放）
-- `GET /api/v1/events/stream`：**SSE 全局事件流**（实时广播 `node.online`、`node.offline`、`node.metric_alert`、`service.heal`、`service.monitor_toggled`）
+- `GET /api/v1/events/stream`：**SSE 全局事件流**（实时广播 `node.online`、`node.offline`、`node.metric_alert`、`node.metrics_alert_toggled`、`service.heal`、`service.monitor_toggled`、`settings.metrics_alert_updated`）
+- `GET /api/v1/settings/metrics-alert` / `PUT /api/v1/settings/metrics-alert` / `POST /api/v1/settings/metrics-alert/reset`：查询、热更新（持久化至 DB 并实时生效）或重置主机指标告警阈值、防抖动迟滞参数与冷却时间
 - `GET /api/v1/heal-events` / `GET /api/v1/audit-logs`：查询服务自愈现场快照历史与全量操作审计日志
 - `POST /api/v1/alerts/test`：发送测试通知，一次性验证已配置的 Webhook / 钉钉网关 / 邮件通道连通性（可选传 `{"mail_to":"..."}`）
 

@@ -1,0 +1,268 @@
+package server
+
+import (
+	"Talos/conf"
+	"Talos/internal/pkg/executor"
+	"Talos/internal/pkg/notifier"
+	talospb "Talos/internal/proto"
+	"Talos/internal/server/store"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type capturedAlert struct {
+	Title    string `json:"title"`
+	Severity string `json:"severity"`
+	Host     string `json:"host"`
+	Service  string `json:"service"`
+	Event    string `json:"event_type"`
+}
+
+func newHubForAlertTests(t *testing.T, alertCfg conf.MetricsAlertConf, suppressSec int) (*SessionHub, *[]capturedAlert, *sync.Mutex) {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		alerts []capturedAlert
+	)
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var a capturedAlert
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		alerts = append(alerts, a)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(webhookSrv.Close)
+
+	repo, err := store.Open(conf.DatabaseConf{
+		Driver: "sqlite",
+		DSN:    filepath.Join(t.TempDir(), "hub_test.db"),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	if err := repo.UpsertNodeRegistration(context.Background(), &store.Node{
+		ID:        "node-cpu-1",
+		Hostname:  "app-srv-01",
+		PrimaryIP: "10.79.10.21",
+	}); err != nil {
+		t.Fatalf("register node: %v", err)
+	}
+
+	guard, _ := executor.NewCommandGuard(nil)
+	cfg := &conf.ServerConf{
+		MetricsAlert: alertCfg,
+		Alert: conf.AlertConf{
+			Enabled:         true,
+			WebhookURL:      webhookSrv.URL + "/hook",
+			SuppressSeconds: suppressSec,
+		},
+	}
+	notif := notifier.New(cfg.Alert)
+	hub := NewSessionHub(cfg, repo, guard, notif)
+	return hub, &alerts, &mu
+}
+
+func waitForAlertCount(t *testing.T, alerts *[]capturedAlert, mu *sync.Mutex, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(*alerts)
+		mu.Unlock()
+		if n >= want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("expected %d alerts, got %d: %+v", want, len(*alerts), *alerts)
+}
+
+func TestMetricAlertsHysteresisDebounceAndNoOrphanRecovery(t *testing.T) {
+	hub, alerts, mu := newHubForAlertTests(t, conf.MetricsAlertConf{
+		Enabled:                  true,
+		CPUThreshold:             90,
+		MemThreshold:             90,
+		DiskThreshold:            90,
+		InodeThreshold:           90,
+		ConsecutiveCount:         3,
+		HysteresisPercent:        5, // recover cutoff = 85%
+		RecoveryConsecutiveCount: 3,
+		OOMAlertEnabled:          true,
+	}, 300)
+	ctx := context.Background()
+
+	feedCPU := func(vals ...float64) {
+		for _, v := range vals {
+			hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{
+				NodeID:     "node-cpu-1",
+				CPUPercent: v,
+			})
+		}
+	}
+
+	// 2 samples above 90% then drop -> should NOT trigger.
+	feedCPU(92, 93, 88)
+	// 3 consecutive samples >= 90% -> triggers 1 warning.
+	feedCPU(91, 92, 95)
+	waitForAlertCount(t, alerts, mu, 1)
+
+	// Oscillating inside deadband (85, 90) and above 90 must NOT trigger recovery or extra warnings.
+	feedCPU(89.9, 86.0, 88.5, 91.0, 85.1, 84.0, 84.0, 86.0, 84.0, 84.0)
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if len(*alerts) != 1 {
+		t.Fatalf("expected still 1 alert during deadband/incomplete recovery, got %d: %+v", len(*alerts), *alerts)
+	}
+	if (*alerts)[0].Severity != "warning" || (*alerts)[0].Host != "app-srv-01 (10.79.10.21)" {
+		t.Fatalf("unexpected first alert payload: %+v", (*alerts)[0])
+	}
+	mu.Unlock()
+
+	// 3 consecutive samples <= 85% -> triggers 1 clean recovery.
+	feedCPU(85.0, 80.0, 75.0)
+	waitForAlertCount(t, alerts, mu, 2)
+
+	// Spike again within 300s cooldown: warning is SUPPRESSED, so subsequent recovery MUST NOT send an orphan recovery!
+	feedCPU(95, 96, 97)             // warning suppressed by 300s cooldown
+	feedCPU(60, 55, 50)             // recovery must be dropped (no orphan recovery!)
+	feedCPU(92, 94, 93, 40, 40, 40) // another suppressed cycle -> still zero orphan recovery
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*alerts) != 2 {
+		t.Fatalf("expected exactly 2 alerts (1 warning + 1 recovery, zero orphan recoveries), got %d: %+v", len(*alerts), *alerts)
+	}
+	if (*alerts)[1].Severity != "recovery" {
+		t.Fatalf("expected second alert recovery, got %+v", (*alerts)[1])
+	}
+}
+
+func TestOOMTogglePerNodeToggleAndHealEventNoOrphanRecovery(t *testing.T) {
+	hub, alerts, mu := newHubForAlertTests(t, conf.MetricsAlertConf{
+		Enabled:                  true,
+		CPUThreshold:             90,
+		MemThreshold:             90,
+		DiskThreshold:            90,
+		InodeThreshold:           90,
+		ConsecutiveCount:         2,
+		HysteresisPercent:        5,
+		RecoveryConsecutiveCount: 2,
+		OOMAlertEnabled:          false,
+	}, 300)
+	ctx := context.Background()
+
+	// 1. OOM disabled -> OOMKillDelta > 0 produces no alert.
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", OOMKillDelta: 2})
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if len(*alerts) != 0 {
+		t.Fatalf("expected 0 alerts with oom_alert_enabled=false, got %+v", *alerts)
+	}
+	mu.Unlock()
+
+	// Enable OOM via runtime settings update -> OOM alert now fires.
+	if _, err := hub.UpdateMetricsAlertSettings(ctx, store.MetricsAlertSettings{
+		Enabled:                  true,
+		CPUThreshold:             90,
+		MemThreshold:             90,
+		DiskThreshold:            90,
+		InodeThreshold:           90,
+		ConsecutiveCount:         2,
+		HysteresisPercent:        5,
+		RecoveryConsecutiveCount: 2,
+		SuppressSeconds:          300,
+		OOMAlertEnabled:          true,
+	}, "admin", "api"); err != nil {
+		t.Fatalf("UpdateMetricsAlertSettings: %v", err)
+	}
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", OOMKillDelta: 1})
+	waitForAlertCount(t, alerts, mu, 1)
+
+	// 2. Per-node metrics alert disable suppresses alerts & clears active metric state/incidents.
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 95})
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 96})
+	waitForAlertCount(t, alerts, mu, 2)
+
+	if _, err := hub.SetNodeMetricsAlertEnabled(ctx, "node-cpu-1", false, "admin", "api"); err != nil {
+		t.Fatalf("SetNodeMetricsAlertEnabled(false): %v", err)
+	}
+	// While disabled, low CPU does not emit recovery and high memory does not emit warning.
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 10, MemPercent: 99})
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 10, MemPercent: 99})
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if len(*alerts) != 2 {
+		t.Fatalf("expected no alerts while node metrics alert disabled, got %d: %+v", len(*alerts), *alerts)
+	}
+	mu.Unlock()
+
+	// Re-enable node -> fresh healthy samples must NOT trigger a stale recovery.
+	if _, err := hub.SetNodeMetricsAlertEnabled(ctx, "node-cpu-1", true, "admin", "api"); err != nil {
+		t.Fatalf("SetNodeMetricsAlertEnabled(true): %v", err)
+	}
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 10})
+	hub.evaluateMetricAlerts(ctx, "node-cpu-1", &store.NodeMetric{NodeID: "node-cpu-1", CPUPercent: 10})
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if len(*alerts) != 2 {
+		t.Fatalf("expected no stale recovery after re-enabling node, got %d: %+v", len(*alerts), *alerts)
+	}
+	mu.Unlock()
+
+	// 3. HealEvent orphan recovery protection via IncidentKey.
+	hub.handleHealEvent(ctx, "node-cpu-1", &talospb.HealEventReport{
+		EventId:     "ev-1",
+		ServiceName: "orders",
+		EventType:   talospb.HealEventType_HEAL_EVENT_RESTARTING,
+		Reason:      "port down",
+	})
+	waitForAlertCount(t, alerts, mu, 3)
+
+	hub.handleHealEvent(ctx, "node-cpu-1", &talospb.HealEventReport{
+		EventId:     "ev-2",
+		ServiceName: "orders",
+		EventType:   talospb.HealEventType_HEAL_EVENT_RECOVERED,
+		Reason:      "service recovered",
+	})
+	waitForAlertCount(t, alerts, mu, 4)
+
+	// Second outage within 300s cooldown: RESTARTING is suppressed -> subsequent RECOVERED must NOT fire.
+	hub.handleHealEvent(ctx, "node-cpu-1", &talospb.HealEventReport{
+		EventId:     "ev-3",
+		ServiceName: "orders",
+		EventType:   talospb.HealEventType_HEAL_EVENT_RESTARTING,
+		Reason:      "port down again",
+	})
+	hub.handleHealEvent(ctx, "node-cpu-1", &talospb.HealEventReport{
+		EventId:     "ev-4",
+		ServiceName: "orders",
+		EventType:   talospb.HealEventType_HEAL_EVENT_RECOVERED,
+		Reason:      "service recovered",
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*alerts) != 4 {
+		t.Fatalf("expected exactly 4 alerts total (no orphan heal recovery), got %d: %+v", len(*alerts), *alerts)
+	}
+	if !strings.Contains((*alerts)[3].Title, "[服务恢复]") {
+		t.Fatalf("expected 4th alert to be service recovery, got %+v", (*alerts)[3])
+	}
+}
