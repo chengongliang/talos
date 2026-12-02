@@ -11,6 +11,7 @@ import (
 var (
 	shanghaiOnce sync.Once
 	shanghaiLoc  *time.Location
+	localOnce    sync.Once
 )
 
 // Location returns the Asia/Shanghai (UTC+8) location, falling back to fixed +08:00 if tzdata lookup fails.
@@ -25,10 +26,12 @@ func Location() *time.Location {
 	return shanghaiLoc
 }
 
-// EnsureUTC8 pins time.Local to Asia/Shanghai (UTC+8) and returns the location.
+// EnsureUTC8 pins time.Local to Asia/Shanghai (UTC+8) once and returns the location.
 func EnsureUTC8() *time.Location {
 	loc := Location()
-	time.Local = loc
+	localOnce.Do(func() {
+		time.Local = loc
+	})
 	return loc
 }
 

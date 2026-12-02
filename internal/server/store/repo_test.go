@@ -39,7 +39,7 @@ func TestListServicesPaginationAndSQLInjectionSafety(t *testing.T) {
 	}
 
 	// Verify pagination count reflects total rows (3), not pageSize (2).
-	list, total, err := repo.ListServices(ctx, 1, 2, "", "")
+	list, total, err := repo.ListServices(ctx, 1, 2, "", "", nil)
 	if err != nil {
 		t.Fatalf("ListServices failed: %v", err)
 	}
@@ -48,17 +48,124 @@ func TestListServicesPaginationAndSQLInjectionSafety(t *testing.T) {
 	}
 
 	// Verify SQL injection attempt on searchField is rejected by column whitelist.
-	if _, _, err := repo.ListServices(ctx, 1, 10, "name = '' OR 1=1 --", "x"); err == nil {
+	if _, _, err := repo.ListServices(ctx, 1, 10, "name = '' OR 1=1 --", "x", nil); err == nil {
 		t.Fatal("expected SQL injection searchField to be rejected")
 	}
 
 	// Verify parameterized searchValue cannot bypass query.
-	list, total, err = repo.ListServices(ctx, 1, 10, "name", "' OR '1'='1")
+	list, total, err = repo.ListServices(ctx, 1, 10, "name", "' OR '1'='1", nil)
 	if err != nil {
 		t.Fatalf("ListServices parameterized failed: %v", err)
 	}
 	if total != 0 || len(list) != 0 {
 		t.Fatalf("expected 0 results for injection value, got total=%d", total)
+	}
+}
+
+func TestServiceEnabledDefaultsFilterAndNodeSync(t *testing.T) {
+	repo := openTestRepo(t)
+	ctx := context.Background()
+
+	// 1. Omitted Enabled defaults to true.
+	svcDefault := &Service{Name: "svc-default", Env: "prod", CheckType: "port", Port: 8081, CheckPort: true}
+	if err := repo.SaveService(ctx, svcDefault); err != nil {
+		t.Fatalf("SaveService(default): %v", err)
+	}
+	if svcDefault.Enabled == nil || !*svcDefault.Enabled {
+		t.Fatalf("expected default enabled=true, got %v", svcDefault.Enabled)
+	}
+
+	// 2. Explicit Enabled=false must persist as false (not overwritten by DB default true).
+	svcDisabled := &Service{Name: "svc-disabled", Env: "prod", CheckType: "port", Port: 8082, CheckPort: true, Enabled: BoolPtr(false)}
+	if err := repo.SaveService(ctx, svcDisabled); err != nil {
+		t.Fatalf("SaveService(disabled): %v", err)
+	}
+	loadedDisabled, err := repo.GetService(ctx, svcDisabled.ID)
+	if err != nil {
+		t.Fatalf("GetService(disabled): %v", err)
+	}
+	if loadedDisabled.Enabled == nil || *loadedDisabled.Enabled {
+		t.Fatalf("expected persisted enabled=false, got %v", loadedDisabled.Enabled)
+	}
+
+	// 3. SaveService update with nil Enabled preserves existing false value.
+	updateWithoutEnabled := &Service{
+		ID:        svcDisabled.ID,
+		Name:      "svc-disabled",
+		Env:       "prod",
+		Owner:     "ops",
+		CheckType: "port",
+		Port:      8082,
+		CheckPort: true,
+	}
+	if err := repo.SaveService(ctx, updateWithoutEnabled); err != nil {
+		t.Fatalf("SaveService(update omit enabled): %v", err)
+	}
+	if updateWithoutEnabled.Enabled == nil || *updateWithoutEnabled.Enabled {
+		t.Fatalf("expected update with nil enabled to preserve false, got %v", updateWithoutEnabled.Enabled)
+	}
+
+	// 4. ListServices enabled filtering.
+	enabledList, enabledTotal, err := repo.ListServices(ctx, 1, 10, "", "", BoolPtr(true))
+	if err != nil || enabledTotal != 1 || len(enabledList) != 1 || enabledList[0].Name != "svc-default" {
+		t.Fatalf("ListServices(enabled=true) unexpected: total=%d list=%+v err=%v", enabledTotal, enabledList, err)
+	}
+	disabledList, disabledTotal, err := repo.ListServices(ctx, 1, 10, "", "", BoolPtr(false))
+	if err != nil || disabledTotal != 1 || len(disabledList) != 1 || disabledList[0].Name != "svc-disabled" {
+		t.Fatalf("ListServices(enabled=false) unexpected: total=%d list=%+v err=%v", disabledTotal, disabledList, err)
+	}
+
+	// 5. GetServicesForNode only returns enabled bound services while preserving bindings.
+	if _, err := repo.ReplaceServiceBindings(ctx, svcDefault.ID, []string{"node-1"}); err != nil {
+		t.Fatalf("bind svcDefault: %v", err)
+	}
+	if _, err := repo.ReplaceServiceBindings(ctx, svcDisabled.ID, []string{"node-1"}); err != nil {
+		t.Fatalf("bind svcDisabled: %v", err)
+	}
+	nodeSvcs, err := repo.GetServicesForNode(ctx, "node-1", "10.0.0.1")
+	if err != nil || len(nodeSvcs) != 1 || nodeSvcs[0].ID != svcDefault.ID {
+		t.Fatalf("expected only svcDefault for node-1, got %+v err=%v", nodeSvcs, err)
+	}
+
+	// 6. SetServiceEnabled toggles false -> true (including idempotent repeat) and true -> false cleanly and keeps bindings.
+	toggled, err := repo.SetServiceEnabled(ctx, svcDisabled.ID, true)
+	if err != nil {
+		t.Fatalf("SetServiceEnabled(true): %v", err)
+	}
+	if !toggled.IsEnabled() {
+		t.Fatalf("expected toggled service enabled=true")
+	}
+	assertUTC8Zone(t, "service.UpdatedAt", toggled.UpdatedAt)
+
+	// Idempotent call with the same enabled value must succeed (critical on MySQL without clientFoundRows=true).
+	toggledAgain, err := repo.SetServiceEnabled(ctx, svcDisabled.ID, true)
+	if err != nil {
+		t.Fatalf("SetServiceEnabled(true) idempotent repeat: %v", err)
+	}
+	if !toggledAgain.IsEnabled() {
+		t.Fatalf("expected idempotent toggled service enabled=true")
+	}
+
+	nodeSvcs, err = repo.GetServicesForNode(ctx, "node-1", "10.0.0.1")
+	if err != nil || len(nodeSvcs) != 2 {
+		t.Fatalf("expected 2 enabled services for node-1 after enable, got %d err=%v", len(nodeSvcs), err)
+	}
+
+	if _, err := repo.SetServiceEnabled(ctx, svcDefault.ID, false); err != nil {
+		t.Fatalf("SetServiceEnabled(false): %v", err)
+	}
+	bound, err := repo.GetServiceBindings(ctx, svcDefault.ID)
+	if err != nil || len(bound) != 1 || bound[0] != "node-1" {
+		t.Fatalf("expected bindings to remain intact when disabled, got %v err=%v", bound, err)
+	}
+	nodeSvcs, err = repo.GetServicesForNode(ctx, "node-1", "10.0.0.1")
+	if err != nil || len(nodeSvcs) != 1 || nodeSvcs[0].ID != svcDisabled.ID {
+		t.Fatalf("expected only svcDisabled after disabling svcDefault, got %+v err=%v", nodeSvcs, err)
+	}
+
+	// 7. SetServiceEnabled returns not-found for unknown ID.
+	if _, err := repo.SetServiceEnabled(ctx, 99999, false); !IsNotFound(err) {
+		t.Fatalf("expected ErrRecordNotFound for unknown id, got %v", err)
 	}
 }
 

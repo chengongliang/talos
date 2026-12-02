@@ -18,6 +18,8 @@ type HubService interface {
 	RequestFileSync(ctx context.Context, nodeID string, cmd *talospb.FileSyncCommand, actor, source string) (*talospb.FileSyncResponse, error)
 	SubscribeTask(taskID string) (history []store.TaskChunkEvent, ch <-chan store.TaskChunkEvent, done bool, unsubscribe func())
 	SubscribeEvents() (ch <-chan store.GlobalEvent, unsubscribe func())
+	PublishGlobalEvent(ev store.GlobalEvent)
+	ClearServiceHealState(nodeIDs []string, serviceNames ...string)
 	SendTestAlert(ctx context.Context, mailTo string) error
 }
 
@@ -58,6 +60,7 @@ func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *
 	mux.HandleFunc("GET /api/v1/services", h.handleListServices)
 	mux.HandleFunc("POST /api/v1/services", h.handleCreateService)
 	mux.HandleFunc("PUT /api/v1/services/{id}", h.handleUpdateService)
+	mux.HandleFunc("PUT /api/v1/services/{id}/enabled", h.handleSetServiceEnabled)
 	mux.HandleFunc("DELETE /api/v1/services/{id}", h.handleDeleteService)
 	mux.HandleFunc("GET /api/v1/services/{id}/bindings", h.handleGetServiceBindings)
 	mux.HandleFunc("PUT /api/v1/services/{id}/bindings", h.handleReplaceServiceBindings)

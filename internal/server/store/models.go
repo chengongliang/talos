@@ -90,8 +90,19 @@ type Service struct {
 	CheckIntervalSec  int32     `gorm:"default:10" json:"check_interval_sec"`
 	CooldownSec       int32     `gorm:"default:5" json:"cooldown_sec"`
 	MailTo            string    `gorm:"size:255" json:"mail_to"`
+	Enabled           *bool     `gorm:"column:enabled;not null;default:true" json:"enabled"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// BoolPtr returns a pointer to the provided bool value.
+func BoolPtr(v bool) *bool {
+	return &v
+}
+
+// IsEnabled reports whether monitoring and self-healing are enabled for this service (default true).
+func (s Service) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
 }
 
 // ToProto converts a DB Service into its protobuf ServiceSpec representation.

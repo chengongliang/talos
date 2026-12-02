@@ -225,14 +225,16 @@ auto_diagnose_on_alert = false         # true 时故障自愈事件异步生成 
 ### 2. 服务监控与自愈策略
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/v1/services` | 分页查询监控服务列表（支持安全字段筛选 `search_field=name|env|owner|check_type`） |
-| `POST /api/v1/services` | 创建监控策略 |
-| `PUT /api/v1/services/{id}` | 更新监控策略并实时同步至所有绑定节点 |
+| `GET /api/v1/services` | 分页查询监控服务列表（支持安全字段筛选 `search_field=name|env|owner|check_type` 与启停筛选 `enabled=true|false`） |
+| `POST /api/v1/services` | 创建监控策略（`enabled` 可选，默认 `true`） |
+| `PUT /api/v1/services/{id}` | 更新监控策略并实时同步至所有绑定节点（未传 `enabled` 时保留原启停状态） |
+| `PUT /api/v1/services/{id}/enabled` | 启停指定服务的监控与自愈（`{"enabled": true|false}`），保留绑定关系并实时热同步在线节点 |
 | `DELETE /api/v1/services/{id}` | 删除监控策略及绑定并通知节点刷新 |
 | `GET /api/v1/services/{id}/bindings` | 查询绑定节点列表 |
 | `PUT /api/v1/services/{id}/bindings` | 全量事务替换绑定节点列表（支持部分或全部解绑并立即推送变更） |
 
 **核心 `Service` 字段参考**：
+- `enabled`：监控启停开关（默认 `true`）；设为 `false` 后保留策略配置与节点绑定，但 Server 会立即从在线 Agent 的下发列表中移除该服务，停止巡检、自愈与告警并清空旧的告警防重状态；重新开启后立即热同步恢复监控。
 - `check_type`：基础探活方式，支持 `process`（匹配 `cmdline_pattern` 与 `proc_num`）、`port`（TCP 连通性）、`http`（校验 `http_url`、`http_method`、`http_json_path` 与 `http_expect`）、`systemd`（`systemd_unit`）、`docker`（`docker_container`）、`script`（`check_script`）。
 - 叠加检测：`check_port=true`（附加校验 `port`）、`check_http=true`、`check_log=true`（按 `log_path` 和 `;` 分隔的 `log_keywords` 做增量游标监控）。
 - 自愈控制：`heal_cmd`、`cwd`、`owner`（仅当 `owner` 可被 `os/user.Lookup` 解析为宿主机真实系统用户且 Agent 以 root 运行时才降权执行；非系统用户名（如中文责任人姓名或显示名）仅作为页面/告警责任人展示元数据）、`restart_limit`、`cooldown_sec`（指数退避基数）、`log_clean_max_files` 与 `log_clean_max_size_mb`（每 30 分钟自动清理旧日志）。
@@ -242,7 +244,7 @@ auto_diagnose_on_alert = false         # true 时故障自愈事件异步生成 
 - `GET /api/v1/tasks` / `GET /api/v1/tasks/{id}`：查询任务列表与执行归档详情
 - `POST /api/v1/tasks/{id}/cancel`：立即发送终止信号清理远程子进程树
 - `GET /api/v1/tasks/{id}/stream`：**SSE 实时流**（推送 `started` / `stdout` / `stderr` / `done`，支持断线后或稍晚接入时的历史 chunk 回放）
-- `GET /api/v1/events/stream`：**SSE 全局事件流**（实时广播 `node.online`、`node.offline`、`node.metric_alert`、`service.heal`）
+- `GET /api/v1/events/stream`：**SSE 全局事件流**（实时广播 `node.online`、`node.offline`、`node.metric_alert`、`service.heal`、`service.monitor_toggled`）
 - `GET /api/v1/heal-events` / `GET /api/v1/audit-logs`：查询服务自愈现场快照历史与全量操作审计日志
 - `POST /api/v1/alerts/test`：发送测试通知，一次性验证已配置的 Webhook / 钉钉网关 / 邮件通道连通性（可选传 `{"mail_to":"..."}`）
 

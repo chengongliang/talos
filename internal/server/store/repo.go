@@ -277,9 +277,46 @@ func (r *Repo) SaveService(ctx context.Context, svc *Service) error {
 		svc.HTTPTimeoutSec = 5
 	}
 	if svc.ID == 0 {
-		return r.db.WithContext(ctx).Create(svc).Error
+		if svc.Enabled == nil {
+			svc.Enabled = BoolPtr(true)
+		}
+		if err := r.db.WithContext(ctx).Create(svc).Error; err != nil {
+			return err
+		}
+		normalizeService(svc)
+		return nil
 	}
-	return r.db.WithContext(ctx).Save(svc).Error
+
+	var existing Service
+	if err := r.db.WithContext(ctx).Where("id = ?", svc.ID).First(&existing).Error; err != nil {
+		return err
+	}
+	if svc.Enabled == nil {
+		svc.Enabled = BoolPtr(existing.IsEnabled())
+	}
+	if svc.CreatedAt.IsZero() && !existing.CreatedAt.IsZero() {
+		svc.CreatedAt = existing.CreatedAt
+	}
+	if err := r.db.WithContext(ctx).Save(svc).Error; err != nil {
+		return err
+	}
+	normalizeService(svc)
+	return nil
+}
+
+// SetServiceEnabled updates only the monitoring enabled toggle for a service and returns the refreshed record.
+func (r *Repo) SetServiceEnabled(ctx context.Context, id uint64, enabled bool) (*Service, error) {
+	var existing Service
+	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&existing).Error; err != nil {
+		return nil, err
+	}
+	if err := r.db.WithContext(ctx).Model(&Service{}).Where("id = ?", id).Updates(map[string]any{
+		"enabled":    enabled,
+		"updated_at": tz.Now(),
+	}).Error; err != nil {
+		return nil, err
+	}
+	return r.GetService(ctx, id)
 }
 
 // GetService fetches one service by ID.
@@ -314,9 +351,12 @@ func (r *Repo) DeleteService(ctx context.Context, id uint64) ([]string, error) {
 	return affected, err
 }
 
-// ListServices performs parameterized, SQL-injection-safe pagination and optional field filtering.
-func (r *Repo) ListServices(ctx context.Context, page, pageSize int, searchField, keyword string) ([]Service, int64, error) {
+// ListServices performs parameterized, SQL-injection-safe pagination and optional field/enabled filtering.
+func (r *Repo) ListServices(ctx context.Context, page, pageSize int, searchField, keyword string, enabled *bool) ([]Service, int64, error) {
 	q := r.db.WithContext(ctx).Model(&Service{})
+	if enabled != nil {
+		q = q.Where("enabled = ?", *enabled)
+	}
 	kw := strings.TrimSpace(keyword)
 	if kw != "" {
 		field := strings.TrimSpace(strings.ToLower(searchField))
@@ -417,7 +457,7 @@ func (r *Repo) ReplaceServiceBindings(ctx context.Context, serviceID uint64, nod
 	return affected, nil
 }
 
-// GetServicesForNode resolves all services bound to either nodeID or primaryIP.
+// GetServicesForNode resolves all enabled services bound to either nodeID or primaryIP.
 func (r *Repo) GetServicesForNode(ctx context.Context, nodeID, primaryIP string) ([]Service, error) {
 	keys := make([]string, 0, 2)
 	if nodeID != "" {
@@ -441,7 +481,7 @@ func (r *Repo) GetServicesForNode(ctx context.Context, nodeID, primaryIP string)
 		return []Service{}, nil
 	}
 	var services []Service
-	if err := r.db.WithContext(ctx).Where("id IN ?", serviceIDs).Order("id ASC").Find(&services).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("id IN ? AND enabled = ?", serviceIDs, true).Order("id ASC").Find(&services).Error; err != nil {
 		return nil, err
 	}
 	for i := range services {
@@ -610,6 +650,9 @@ func normalizeNodeMetric(m *NodeMetric) {
 func normalizeService(s *Service) {
 	if s == nil {
 		return
+	}
+	if s.Enabled == nil {
+		s.Enabled = BoolPtr(true)
 	}
 	s.CreatedAt = tz.InUTC8(s.CreatedAt)
 	s.UpdatedAt = tz.InUTC8(s.UpdatedAt)

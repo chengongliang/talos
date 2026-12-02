@@ -782,6 +782,62 @@ func (h *SessionHub) SubscribeEvents() (<-chan GlobalEvent, func()) {
 	}
 }
 
+// PublishGlobalEvent broadcasts an operational event to all SSE subscribers.
+func (h *SessionHub) PublishGlobalEvent(ev GlobalEvent) {
+	h.publishGlobalEvent(ev)
+}
+
+// ClearServiceHealState clears cached DOWN/EXHAUSTED alert-deduplication entries for the given
+// nodes and service names so re-enabling or renaming a service starts with a clean alert slate.
+func (h *SessionHub) ClearServiceHealState(nodeIDs []string, serviceNames ...string) {
+	names := make([]string, 0, len(serviceNames))
+	seenName := make(map[string]struct{}, len(serviceNames))
+	for _, raw := range serviceNames {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seenName[trimmed]; !ok {
+			seenName[trimmed] = struct{}{}
+			names = append(names, trimmed)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+
+	resolvedNodes := make(map[string]struct{}, len(nodeIDs)*2)
+	for _, raw := range nodeIDs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		resolvedNodes[trimmed] = struct{}{}
+		if sess := h.findSessionByKey(trimmed); sess != nil && sess.nodeID != "" {
+			resolvedNodes[sess.nodeID] = struct{}{}
+		}
+	}
+
+	h.alertMu.Lock()
+	defer h.alertMu.Unlock()
+	if len(resolvedNodes) == 0 {
+		for k := range h.healState {
+			for _, name := range names {
+				if strings.HasSuffix(k, "::"+name) {
+					delete(h.healState, k)
+					break
+				}
+			}
+		}
+		return
+	}
+	for nid := range resolvedNodes {
+		for _, name := range names {
+			delete(h.healState, nid+"::"+name)
+		}
+	}
+}
+
 func (h *SessionHub) publishGlobalEvent(ev GlobalEvent) {
 	h.eventsMu.Lock()
 	subs := make([]chan GlobalEvent, 0, len(h.eventSubs))

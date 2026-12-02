@@ -127,6 +127,7 @@ func (t *Toolset) registerAll() {
 			"type": "object",
 			"properties": map[string]any{
 				"keyword":   map[string]any{"type": "string", "description": "Optional service name/env/owner keyword."},
+				"enabled":   map[string]any{"type": "boolean", "description": "Optional filter by monitoring enabled state."},
 				"page":      map[string]any{"type": "integer"},
 				"page_size": map[string]any{"type": "integer"},
 			},
@@ -314,13 +315,14 @@ func (t *Toolset) handleGetNodeDetail(ctx context.Context, _, _ string, rawArgs 
 func (t *Toolset) handleListServices(ctx context.Context, _, _ string, rawArgs json.RawMessage) (any, error) {
 	var args struct {
 		Keyword  string `json:"keyword"`
+		Enabled  *bool  `json:"enabled"`
 		Page     int    `json:"page"`
 		PageSize int    `json:"page_size"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	svcs, total, err := t.repo.ListServices(ctx, args.Page, args.PageSize, "", args.Keyword)
+	svcs, total, err := t.repo.ListServices(ctx, args.Page, args.PageSize, "", args.Keyword, args.Enabled)
 	if err != nil {
 		return nil, err
 	}

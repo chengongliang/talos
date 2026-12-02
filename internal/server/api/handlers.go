@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -285,14 +286,35 @@ func (h *Handler) handleSyncNodeFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseOptionalBoolQuery(raw string) (*bool, error) {
+	trimmed := strings.TrimSpace(strings.ToLower(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	switch trimmed {
+	case "true", "1":
+		return store.BoolPtr(true), nil
+	case "false", "0":
+		return store.BoolPtr(false), nil
+	default:
+		return nil, fmt.Errorf("invalid enabled parameter %q: expected true, false, 1, or 0", raw)
+	}
+}
+
 func (h *Handler) handleListServices(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	enabledFilter, err := parseOptionalBoolQuery(q.Get("enabled"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	list, total, err := h.repo.ListServices(
 		r.Context(),
 		queryInt(r, "page", 1),
 		queryInt(r, "page_size", 50),
 		q.Get("search_field"),
 		q.Get("keyword"),
+		enabledFilter,
 	)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -328,9 +350,22 @@ func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid service id")
 		return
 	}
+	prev, err := h.repo.GetService(r.Context(), id)
+	if err != nil {
+		if store.IsNotFound(err) {
+			writeError(w, http.StatusNotFound, "service not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var svc store.Service
 	if err := json.NewDecoder(r.Body).Decode(&svc); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(svc.Name) == "" {
+		writeError(w, http.StatusBadRequest, "service name is required")
 		return
 	}
 	svc.ID = id
@@ -338,12 +373,91 @@ func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if nodeIDs, err := h.repo.GetServiceBindings(r.Context(), id); err == nil {
-		for _, nid := range nodeIDs {
-			h.hub.SyncNodeServices(r.Context(), nid)
-		}
+
+	nodeIDs, _ := h.repo.GetServiceBindings(r.Context(), id)
+	if !svc.IsEnabled() || prev.Name != svc.Name {
+		h.hub.ClearServiceHealState(nodeIDs, prev.Name, svc.Name)
+	}
+	for _, nid := range nodeIDs {
+		h.hub.SyncNodeServices(r.Context(), nid)
+	}
+	if prev.IsEnabled() != svc.IsEnabled() {
+		h.recordServiceMonitorToggled(r.Context(), &svc, nodeIDs, callerFromReq(r))
 	}
 	writeJSON(w, http.StatusOK, svc)
+}
+
+func (h *Handler) handleSetServiceEnabled(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeError(w, http.StatusBadRequest, "invalid service id")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled (boolean) is required")
+		return
+	}
+
+	svc, err := h.repo.SetServiceEnabled(r.Context(), id, *req.Enabled)
+	if err != nil {
+		if store.IsNotFound(err) {
+			writeError(w, http.StatusNotFound, "service not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	nodeIDs, _ := h.repo.GetServiceBindings(r.Context(), id)
+	if !*req.Enabled {
+		h.hub.ClearServiceHealState(nodeIDs, svc.Name)
+	}
+	for _, nid := range nodeIDs {
+		h.hub.SyncNodeServices(r.Context(), nid)
+	}
+	h.recordServiceMonitorToggled(r.Context(), svc, nodeIDs, callerFromReq(r))
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (h *Handler) recordServiceMonitorToggled(ctx context.Context, svc *store.Service, nodeIDs []string, actor string) {
+	if svc == nil {
+		return
+	}
+	enabled := svc.IsEnabled()
+	detail, _ := json.Marshal(map[string]any{
+		"service_id": svc.ID,
+		"enabled":    enabled,
+		"node_ids":   nodeIDs,
+	})
+	_ = h.repo.CreateAuditLog(ctx, &store.AuditLog{
+		Source:  "api",
+		Actor:   actor,
+		Action:  "toggle_service_monitor",
+		Target:  svc.Name,
+		Detail:  string(detail),
+		Allowed: true,
+	})
+	stateLabel := "started"
+	if !enabled {
+		stateLabel = "stopped"
+	}
+	h.hub.PublishGlobalEvent(store.GlobalEvent{
+		Type:        "service.monitor_toggled",
+		Title:       fmt.Sprintf("Service %s monitoring %s", svc.Name, stateLabel),
+		Detail:      fmt.Sprintf("service_id=%d env=%s enabled=%t synced_nodes=%d", svc.ID, svc.Env, enabled, len(nodeIDs)),
+		Severity:    "info",
+		TimestampMs: time.Now().UnixMilli(),
+		Data: map[string]any{
+			"service_id":   svc.ID,
+			"service_name": svc.Name,
+			"env":          svc.Env,
+			"enabled":      enabled,
+			"node_ids":     nodeIDs,
+		},
+	})
 }
 
 func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request) {
