@@ -1022,8 +1022,19 @@ func (h *SessionHub) handleHealEvent(ctx context.Context, nodeID string, ev *tal
 			}
 			if shouldNotify {
 				msg.AIDiagnosis = aiDiag
-				if err := h.notifier.Dispatch(context.Background(), msg); err != nil {
-					log.Printf("[alert] notify failed (%s/%s/%s): %v", nodeID, ev.GetServiceName(), evType, err)
+				err := h.notifier.Dispatch(context.Background(), msg)
+				entry := store.AuditLog{Source: "alert", Actor: "system", Action: "heal_notify", Target: model.EventID, Allowed: err == nil, Detail: "gateway_accepted"}
+				if !h.notifier.HasChannel(msg) {
+					entry.Allowed = false
+					entry.Detail = "no_channel"
+					entry.Reason = "not_configured"
+				} else if err != nil {
+					entry.Detail = "dispatch_failed"
+					entry.Reason = "channel_error"
+					log.Printf("[alert] dispatch failed for event %s", model.EventID)
+				}
+				if e := h.repo.CreateAuditLog(context.Background(), &entry); e != nil {
+					log.Printf("[alert] unable to save notification audit for %s", model.EventID)
 				}
 			}
 		}()

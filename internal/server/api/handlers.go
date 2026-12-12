@@ -707,16 +707,12 @@ func (h *Handler) handleCallAITool(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Tool      string          `json:"tool"`
 		Arguments json.RawMessage `json:"arguments"`
-		Caller    string          `json:"caller"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Tool == "" {
 		writeError(w, http.StatusBadRequest, "tool is required")
 		return
 	}
-	caller := req.Caller
-	if caller == "" {
-		caller = callerFromReq(r)
-	}
+	caller := callerFromReq(r)
 	res, err := h.toolset.Execute(r.Context(), "ai", caller, req.Tool, req.Arguments)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -738,9 +734,7 @@ func (h *Handler) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if req.Caller == "" {
-		req.Caller = callerFromReq(r)
-	}
+	req.Caller = callerFromReq(r)
 	resp, err := h.llm.Chat(r.Context(), req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

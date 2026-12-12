@@ -118,6 +118,7 @@ func (h *Handler) authMiddleware(next http.Handler) http.Handler {
 		}
 		expected := strings.TrimSpace(h.cfg.Security.APIKey)
 		if expected == "" {
+			r.Header.Del("X-Caller")
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -408,12 +408,13 @@ func TestEndToEndAgentServerSSEAndAI(t *testing.T) {
 	// AI chat tool-calling loop.
 	var chatResp struct {
 		Reply      string `json:"reply"`
+		RequestID  string `json:"request_id"`
 		ToolTraces []struct {
 			Tool string `json:"tool"`
 		} `json:"tool_traces"`
 	}
 	code = doJSON(t, "POST", baseHTTP+"/api/v1/ai/chat", "e2e-api-key", map[string]any{
-		"prompt": "帮我检查当前在线节点情况",
+		"prompt": "帮我检查当前在线节点情况", "caller": "forged",
 	}, &chatResp)
 	if code != 200 || len(chatResp.ToolTraces) != 1 || chatResp.ToolTraces[0].Tool != "list_nodes" {
 		t.Fatalf("unexpected AI chat response: code=%d resp=%+v", code, chatResp)
@@ -422,6 +423,9 @@ func TestEndToEndAgentServerSSEAndAI(t *testing.T) {
 	// Audit logs contain both allowed and blocked entries.
 	var auditResp struct {
 		Logs []struct {
+			Actor   string `json:"actor"`
+			Action  string `json:"action"`
+			Detail  string `json:"detail"`
 			Source  string `json:"source"`
 			Allowed bool   `json:"allowed"`
 		} `json:"logs"`
@@ -431,10 +435,20 @@ func TestEndToEndAgentServerSSEAndAI(t *testing.T) {
 		t.Fatalf("expected audit logs, got code=%d len=%d", code, len(auditResp.Logs))
 	}
 	hasBlocked := false
+	correlated := map[string]bool{}
 	for _, l := range auditResp.Logs {
+		if l.Actor == "forged" {
+			t.Fatal("caller from body accepted")
+		}
+		if chatResp.RequestID != "" && strings.Contains(l.Detail, chatResp.RequestID) {
+			correlated[l.Action] = true
+		}
 		if !l.Allowed {
 			hasBlocked = true
 		}
+	}
+	if !correlated["ai_chat"] || !correlated["ai_tool"] {
+		t.Fatal("missing tool/chat correlation")
 	}
 	if !hasBlocked {
 		t.Fatalf("expected at least one blocked audit log entry")

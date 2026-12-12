@@ -151,6 +151,11 @@ func (n *Notifier) Reserve(msg Message) bool {
 	return true
 }
 
+// HasChannel indicates whether this alert has a configured destination.
+func (n *Notifier) HasChannel(msg Message) bool {
+	return n.cfg.Enabled && (strings.TrimSpace(n.cfg.WebhookURL) != "" || (strings.TrimSpace(n.cfg.DingTalkAPI) != "" && strings.TrimSpace(n.cfg.DingTalkRobot) != "") || (strings.TrimSpace(n.cfg.MailAPI) != "" && (strings.TrimSpace(msg.MailTo) != "" || strings.TrimSpace(n.cfg.MaintainRecipient) != "")))
+}
+
 // Dispatch delivers an already-reserved notification to all configured channels.
 func (n *Notifier) Dispatch(ctx context.Context, msg Message) error {
 	if !n.cfg.Enabled {

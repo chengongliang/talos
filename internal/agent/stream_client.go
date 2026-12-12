@@ -215,7 +215,8 @@ func (c *StreamClient) connectAndServe(ctx context.Context) error {
 	}
 
 	c.setStream(stream)
-	defer c.setStream(nil)
+	// Cancel before clearing the stream under sendMu so any in-flight Send can return.
+	defer func() { cancelStream(); c.setStream(nil) }()
 
 	regInfo, err := c.collector.CollectNodeInfo(streamCtx)
 	if err != nil {
@@ -247,7 +248,7 @@ func (c *StreamClient) connectAndServe(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		_ = stream.CloseSend()
+		// The cancelled stream context closes both directions. CloseSend races Send.
 		return ctx.Err()
 	case recvErr := <-errCh:
 		if recvErr == io.EOF {

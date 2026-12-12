@@ -79,8 +79,14 @@ func (t *Toolset) OpenAITools() []map[string]any {
 }
 
 // Execute invokes a named tool with JSON arguments and records audit trails when mutating or remote-executing.
-func (t *Toolset) Execute(ctx context.Context, source, caller, name string, rawArgs json.RawMessage) (any, error) {
+func (t *Toolset) Execute(ctx context.Context, source, caller, name string, rawArgs json.RawMessage) (result any, err error) {
+	ctx, id := withRequest(ctx)
 	def, ok := t.tools[name]
+	target := "unknown"
+	if ok {
+		target = name
+	}
+	defer func() { recordOutcome(ctx, t.repo, source, caller, "ai_tool", target, id, err == nil) }()
 	if !ok {
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
@@ -394,7 +400,7 @@ func (t *Toolset) handleReadRemoteLog(ctx context.Context, source, caller string
 		Actor:   caller,
 		Action:  "read_remote_log",
 		Target:  args.NodeID + ":" + args.FilePath,
-		Detail:  fmt.Sprintf("tail=%d keyword=%q", args.TailLines, args.Keyword),
+		Detail:  fmt.Sprintf("tail=%d", args.TailLines),
 		Allowed: err == nil && resp.GetError() == "",
 		Reason: func() string {
 			if err != nil {
@@ -486,7 +492,7 @@ func (t *Toolset) handleControl(ctx context.Context, source, caller string, rawA
 			Actor:   caller,
 			Action:  "control_agent:" + args.Action,
 			Target:  args.NodeID,
-			Detail:  string(rawArgs),
+			Detail:  "read_only_mode",
 			Allowed: false,
 			Reason:  errMsg,
 		})

@@ -266,3 +266,26 @@ func TestOOMTogglePerNodeToggleAndHealEventNoOrphanRecovery(t *testing.T) {
 		t.Fatalf("expected 4th alert to be service recovery, got %+v", (*alerts)[3])
 	}
 }
+
+func TestFailedDispatchCorrelatesHealEvent(t *testing.T) {
+	hub, _, _ := newHubForAlertTests(t, conf.MetricsAlertConf{}, 0)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "marker", 503) }))
+	defer receiver.Close()
+	hub.notifier = notifier.New(conf.AlertConf{Enabled: true, WebhookURL: receiver.URL})
+	ctx := context.Background()
+	hub.handleHealEvent(ctx, "node-cpu-1", &talospb.HealEventReport{EventId: "incident-1", ServiceName: "orders", EventType: talospb.HealEventType_HEAL_EVENT_RESTARTING})
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+		logs, _, err := hub.repo.ListAuditLogs(ctx, "alert", 1, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(logs) > 0 {
+			if logs[0].Allowed || logs[0].Target != "incident-1" || logs[0].Detail != "dispatch_failed" {
+				t.Fatal("wrong failure receipt")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("missing notification audit")
+}

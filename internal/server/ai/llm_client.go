@@ -49,6 +49,7 @@ type ChatRequest struct {
 
 // ChatResponse returns the model's final diagnosis/reply and tool execution trace.
 type ChatResponse struct {
+	RequestID  string      `json:"request_id"`
 	Reply      string      `json:"reply"`
 	Model      string      `json:"model"`
 	ToolTraces []ToolTrace `json:"tool_traces,omitempty"`
@@ -77,7 +78,11 @@ func NewLLMClient(cfg conf.AIConf, repo *store.Repo, toolset *Toolset) *LLMClien
 }
 
 // Chat runs a multi-turn tool-calling conversation against the configured LLM endpoint.
-func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (response *ChatResponse, err error) {
+	ctx, id := withRequest(ctx)
+	defer func() {
+		recordOutcome(ctx, c.repo, "ai", req.Caller, "ai_chat", "chat", id, err == nil && response != nil)
+	}()
 	if !c.cfg.Enabled {
 		return nil, fmt.Errorf("AI module is disabled in server configuration")
 	}
@@ -118,6 +123,7 @@ func (c *LLMClient) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, e
 
 		if len(assistantMsg.ToolCalls) == 0 {
 			return &ChatResponse{
+				RequestID:  id,
 				Reply:      assistantMsg.Content,
 				Model:      c.cfg.Model,
 				ToolTraces: traces,
@@ -164,6 +170,8 @@ func (c *LLMClient) DiagnoseHealEvent(ctx context.Context, ev *store.HealEvent, 
 	if !c.cfg.Enabled || strings.TrimSpace(c.cfg.BaseURL) == "" || ev == nil {
 		return ""
 	}
+	success := false
+	defer func() { recordOutcome(ctx, c.repo, "ai", "system", "auto_diagnosis", ev.EventID, ev.EventID, success) }()
 	nodeInfo := ev.NodeID
 	if node != nil {
 		nodeInfo = fmt.Sprintf("%s (%s, %s, %d cores)", node.Hostname, node.PrimaryIP, node.Platform, node.CPUCores)
@@ -181,11 +189,13 @@ func (c *LLMClient) DiagnoseHealEvent(ctx context.Context, ev *store.HealEvent, 
 		{Role: "user", Content: prompt},
 	}, nil)
 	if err != nil {
-		log.Printf("[ai] auto diagnose failed for event %s: %v", ev.EventID, err)
+		log.Printf("[ai] auto diagnose failed for event %s", ev.EventID)
 		return ""
 	}
 	if err := c.repo.UpdateHealEventAIDiagnosis(diagCtx, ev.EventID, msg.Content); err != nil {
-		log.Printf("[ai] save diagnosis failed for event %s: %v", ev.EventID, err)
+		log.Printf("[ai] save diagnosis failed for event %s", ev.EventID)
+	} else {
+		success = true
 	}
 	return msg.Content
 }
