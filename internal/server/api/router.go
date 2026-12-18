@@ -2,6 +2,7 @@ package api
 
 import (
 	"Talos/conf"
+	"Talos/internal/pkg/telemetry"
 	talospb "Talos/internal/proto"
 	"Talos/internal/server/ai"
 	"Talos/internal/server/store"
@@ -94,13 +95,58 @@ func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *
 	mux.HandleFunc("POST /api/v1/ai/call", h.handleCallAITool)
 	mux.HandleFunc("POST /api/v1/ai/chat", h.handleAIChat)
 
-	return h.corsMiddleware(h.authMiddleware(mux))
+	return h.corsMiddleware(h.tracingMiddleware(h.authMiddleware(mux)))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if fl, ok := sr.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (h *Handler) tracingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+		ctx, span := telemetry.StartSpan(ctx, "talos-server/http", r.Method+" "+r.URL.Path, telemetry.SpanKindServer,
+			telemetry.Str("http.request.method", r.Method),
+			telemetry.Str("url.path", r.URL.Path),
+		)
+		defer span.End()
+
+		if tid := telemetry.TraceIDFromContext(ctx); tid != "" {
+			w.Header().Set("X-Trace-Id", tid)
+		}
+		if tp := telemetry.SpanContextFromContext(ctx).Traceparent(); tp != "" {
+			w.Header().Set("traceparent", tp)
+		}
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		span.SetAttributes(telemetry.Int("http.response.status_code", rec.status))
+		if rec.status >= 500 {
+			span.SetStatus(telemetry.StatusError, http.StatusText(rec.status))
+		} else {
+			span.SetStatus(telemetry.StatusOK, "")
+		}
+	})
 }
 
 func (h *Handler) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Caller")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Caller, traceparent, tracestate")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Trace-Id, traceparent")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

@@ -2,6 +2,7 @@ package ai
 
 import (
 	"Talos/conf"
+	"Talos/internal/pkg/telemetry"
 	"Talos/internal/server/store"
 	"bytes"
 	"context"
@@ -201,6 +202,14 @@ func (c *LLMClient) DiagnoseHealEvent(ctx context.Context, ev *store.HealEvent, 
 }
 
 func (c *LLMClient) callCompletions(ctx context.Context, messages []ChatMessage, tools []map[string]any) (*ChatMessage, error) {
+	ctx, span := telemetry.StartSpan(ctx, "talos-server/ai", "gen_ai.chat", telemetry.SpanKindClient,
+		telemetry.Str(telemetry.AttrGenAISystem, "openai_compatible"),
+		telemetry.Str(telemetry.AttrGenAIOperationName, "chat"),
+		telemetry.Str(telemetry.AttrGenAIRequestModel, c.cfg.Model),
+		telemetry.Int("gen_ai.tool.count", len(tools)),
+	)
+	defer span.End()
+
 	endpoint := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
 	reqBody := map[string]any{
 		"model":    c.cfg.Model,
@@ -211,42 +220,72 @@ func (c *LLMClient) callCompletions(ctx context.Context, messages []ChatMessage,
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
+		span.SetStatus(telemetry.StatusError, err.Error())
 		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
+		span.SetStatus(telemetry.StatusError, err.Error())
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
+	telemetry.InjectHTTPHeaders(ctx, req.Header)
 
+	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
+		span.SetStatus(telemetry.StatusError, err.Error())
 		return nil, fmt.Errorf("request llm: %w", err)
 	}
 	defer resp.Body.Close()
+	span.SetAttributes(telemetry.Int("http.response.status_code", resp.StatusCode))
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
+		span.SetStatus(telemetry.StatusError, err.Error())
 		return nil, fmt.Errorf("read llm response: %w", err)
 	}
 	if resp.StatusCode >= 300 {
+		span.SetStatus(telemetry.StatusError, fmt.Sprintf("HTTP %d", resp.StatusCode))
 		return nil, fmt.Errorf("llm status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var parsed struct {
+		Model   string `json:"model"`
 		Choices []struct {
 			Message ChatMessage `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		span.SetStatus(telemetry.StatusError, err.Error())
 		return nil, fmt.Errorf("decode llm response: %w", err)
 	}
 	if len(parsed.Choices) == 0 {
+		span.SetStatus(telemetry.StatusError, "empty choices")
 		return nil, fmt.Errorf("llm returned empty choices")
+	}
+	if parsed.Model != "" {
+		span.SetAttributes(telemetry.Str(telemetry.AttrGenAIResponseModel, parsed.Model))
+	}
+	if parsed.Usage.PromptTokens > 0 {
+		span.SetAttributes(telemetry.Int(telemetry.AttrGenAIInputTokens, parsed.Usage.PromptTokens))
+	}
+	if parsed.Usage.CompletionTokens > 0 {
+		span.SetAttributes(telemetry.Int(telemetry.AttrGenAIOutputTokens, parsed.Usage.CompletionTokens))
+	}
+	span.SetAttributes(telemetry.Float(telemetry.AttrGenAITTFT, time.Since(start).Seconds()))
+	span.SetStatus(telemetry.StatusOK, "")
+	if tid := telemetry.TraceIDFromContext(ctx); tid != "" {
+		log.Printf(`{"component":"talos-ai","event":"llm_chat_complete","trace_id":%q,"span_id":%q,"model":%q,"input_tokens":%d,"output_tokens":%d,"latency_ms":%d}`,
+			tid, telemetry.SpanIDFromContext(ctx), c.cfg.Model, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, time.Since(start).Milliseconds())
 	}
 	msg := parsed.Choices[0].Message
 	return &msg, nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"Talos/conf"
+	"Talos/internal/pkg/telemetry"
 	"Talos/internal/pkg/tz"
 	"Talos/internal/server"
 	"context"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 	_ "time/tzdata"
 )
 
@@ -71,6 +73,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("init server failed: %v", err)
 	}
+
+	telemetry.Init(telemetry.LoadConfigFromEnv("talos-server"))
+	defer func() {
+		sdCtx, sdCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer sdCancel()
+		_ = telemetry.Shutdown(sdCtx)
+	}()
 
 	log.Printf("Starting talos-server v%s (http=%s, grpc=%s, db=%s)", version, cfg.HTTPAddr, cfg.GRPCAddr, cfg.Database.Driver)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
