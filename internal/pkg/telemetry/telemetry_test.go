@@ -69,3 +69,22 @@ func TestTraceparentPropagationAndOTLPExport(t *testing.T) {
 		t.Fatalf("missing resourceSpans: %s", string(gotBody))
 	}
 }
+
+func TestTracerEnqueueAfterShutdownDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	Init(Config{
+		Enabled:      true,
+		ServiceName:  "talos-shutdown-test",
+		OTLPEndpoint: srv.URL,
+	})
+	_, sp := StartSpan(context.Background(), "talos-test", "in-flight", SpanKindInternal)
+	if err := Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown error: %v", err)
+	}
+	// Ending an in-flight span after Shutdown must not panic on a closed channel.
+	sp.End()
+}

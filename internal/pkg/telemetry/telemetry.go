@@ -184,6 +184,8 @@ type Tracer struct {
 	endpoint string
 	client   *http.Client
 	ch       chan *Span
+	mu       sync.RWMutex
+	closed   bool
 	stopOnce sync.Once
 	done     chan struct{}
 }
@@ -233,7 +235,10 @@ func (t *Tracer) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	t.stopOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
 		close(t.ch)
+		t.mu.Unlock()
 	})
 	select {
 	case <-t.done:
@@ -245,6 +250,11 @@ func (t *Tracer) Shutdown(ctx context.Context) error {
 
 func (t *Tracer) enqueue(sp *Span) {
 	if t == nil || t.ch == nil || !sp.sc.Sampled {
+		return
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
 		return
 	}
 	select {

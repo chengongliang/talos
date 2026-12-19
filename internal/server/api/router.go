@@ -114,8 +114,28 @@ func (sr *statusRecorder) Flush() {
 	}
 }
 
+func shouldSkipTracing(method, rawPath string) bool {
+	if strings.EqualFold(method, http.MethodOptions) {
+		return true
+	}
+	p := strings.TrimSpace(rawPath)
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	switch p {
+	case "/healthz", "/ping", "/readyz", "/livez", "/metrics", "/favicon.ico":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *Handler) tracingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if shouldSkipTracing(r.Method, r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
 		ctx, span := telemetry.StartSpan(ctx, "talos-server/http", r.Method+" "+r.URL.Path, telemetry.SpanKindServer,
 			telemetry.Str("http.request.method", r.Method),
