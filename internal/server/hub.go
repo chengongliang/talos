@@ -15,6 +15,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,7 +24,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const maxStoredTaskOutputBytes = 512 * 1024
+const (
+	maxStoredTaskOutputBytes = 512 * 1024
+	sessionMetricsQueueSize  = 4
+)
 
 // AIHook is invoked asynchronously when a self-healing failure warrants AI root-cause diagnosis.
 type AIHook interface {
@@ -41,6 +45,43 @@ type agentSession struct {
 	primaryIP string
 	stream    talospb.AgentChannel_ConnectServer
 	sendMu    sync.Mutex
+
+	lastSeenNano atomic.Int64
+	metricsCh    chan *talospb.NodeMetricsReport
+}
+
+func (s *agentSession) touch(now time.Time) {
+	s.lastSeenNano.Store(now.UnixNano())
+}
+
+func (s *agentSession) lastSeen() time.Time {
+	ns := s.lastSeenNano.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (s *agentSession) enqueueMetrics(rep *talospb.NodeMetricsReport) bool {
+	if s.metricsCh == nil || rep == nil {
+		return false
+	}
+	select {
+	case s.metricsCh <- rep:
+		return true
+	default:
+		// Drop oldest buffered report so stream.Recv() never stalls on slow/locked DB writes.
+		select {
+		case <-s.metricsCh:
+		default:
+		}
+		select {
+		case s.metricsCh <- rep:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 func (s *agentSession) send(msg *talospb.ServerMessage) error {
@@ -240,11 +281,23 @@ func (h *SessionHub) Connect(stream talospb.AgentChannel_ConnectServer) error {
 	}
 
 	var (
-		session *agentSession
-		nodeID  string
+		session       *agentSession
+		nodeID        string
+		metricsCancel context.CancelFunc
+		metricsDone   chan struct{}
 	)
 
+	stopMetricsWorker := func() {
+		if metricsCancel != nil {
+			metricsCancel()
+			<-metricsDone
+			metricsCancel = nil
+			metricsDone = nil
+		}
+	}
+
 	defer func() {
+		stopMetricsWorker()
 		if nodeID != "" && session != nil {
 			h.removeSession(nodeID, session)
 		}
@@ -261,6 +314,9 @@ func (h *SessionHub) Connect(stream talospb.AgentChannel_ConnectServer) error {
 		if msg == nil {
 			continue
 		}
+		if session != nil {
+			session.touch(tz.Now())
+		}
 
 		switch p := msg.Payload.(type) {
 		case *talospb.AgentMessage_Register:
@@ -268,17 +324,38 @@ func (h *SessionHub) Connect(stream talospb.AgentChannel_ConnectServer) error {
 			if reg == nil || strings.TrimSpace(reg.GetNodeId()) == "" {
 				return status.Error(codes.InvalidArgument, "missing node_id in registration")
 			}
+			stopMetricsWorker()
 			nodeID = reg.GetNodeId()
 			session = &agentSession{
 				nodeID:    nodeID,
 				primaryIP: reg.GetPrimaryIp(),
 				stream:    stream,
+				metricsCh: make(chan *talospb.NodeMetricsReport, sessionMetricsQueueSize),
 			}
+			session.touch(tz.Now())
 			h.registerSession(stream.Context(), session, reg)
+			session.touch(tz.Now())
+
+			workerCtx, cancel := context.WithCancel(stream.Context())
+			metricsCancel = cancel
+			metricsDone = make(chan struct{})
+			go func(sess *agentSession, id string, wctx context.Context, done chan struct{}) {
+				defer close(done)
+				for {
+					select {
+					case <-wctx.Done():
+						return
+					case rep := <-sess.metricsCh:
+						if rep != nil {
+							h.handleMetricsReport(wctx, id, rep)
+						}
+					}
+				}
+			}(session, nodeID, workerCtx, metricsDone)
 
 		case *talospb.AgentMessage_Metrics:
-			if nodeID != "" && p.Metrics != nil {
-				h.handleMetricsReport(stream.Context(), nodeID, p.Metrics)
+			if nodeID != "" && session != nil && p.Metrics != nil {
+				session.enqueueMetrics(p.Metrics)
 			}
 
 		case *talospb.AgentMessage_TaskEvent:
@@ -1541,41 +1618,91 @@ func (h *SessionHub) RunMaintenanceLoops(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-offlineTicker.C:
-			cutoff := time.Now().Add(-time.Duration(h.cfg.NodeOfflineTimeoutSec) * time.Second)
-			if ids, err := h.repo.MarkStaleNodesOffline(ctx, cutoff); err == nil && len(ids) > 0 {
-				for _, id := range ids {
-					title := fmt.Sprintf("Node %s heartbeat timed out (offline)", id)
-					h.publishGlobalEvent(GlobalEvent{
-						Type:        "node.offline",
-						NodeID:      id,
-						Title:       title,
-						Severity:    "warning",
-						TimestampMs: time.Now().UnixMilli(),
-					})
-					if h.notifier != nil {
-						if err := h.notifier.Notify(ctx, notifier.Message{
-							DedupeKey: "node-offline:" + id,
-							Title:     title,
-							Content:   title,
-							Severity:  "warning",
-							NodeID:    id,
-							Host:      id,
-							EventType: "NODE_OFFLINE",
-						}); err != nil {
-							log.Printf("[alert] node offline notify failed (%s): %v", id, err)
-						}
-					}
-				}
-			}
+			h.checkOfflineNodes(ctx)
 			h.cleanupFinishedTaskStreams(5 * time.Minute)
 		case <-pruneTicker.C:
 			days := h.cfg.Database.RetentionDays
 			if days <= 0 {
 				days = 7
 			}
-			cutoff := time.Now().AddDate(0, 0, -days)
-			if removed, err := h.repo.PurgeOldMetrics(ctx, cutoff); err == nil && removed > 0 {
+			cutoff := tz.Now().AddDate(0, 0, -days)
+			if removed, err := h.repo.PurgeOldMetrics(ctx, cutoff); err != nil {
+				log.Printf("[hub] purge expired node_metrics failed: %v", err)
+			} else if removed > 0 {
 				log.Printf("[hub] purged %d expired node_metrics rows", removed)
+			}
+		}
+	}
+}
+
+func (h *SessionHub) offlineTimeout() time.Duration {
+	sec := 45
+	if h.cfg != nil && h.cfg.NodeOfflineTimeoutSec > 0 {
+		sec = h.cfg.NodeOfflineTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (h *SessionHub) freshSessionNodeIDs(cutoff time.Time) []string {
+	h.sessMu.RLock()
+	defer h.sessMu.RUnlock()
+	out := make([]string, 0, len(h.sessions))
+	for id, sess := range h.sessions {
+		if sess != nil && !sess.lastSeen().Before(cutoff) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (h *SessionHub) hasFreshSession(nodeID string, cutoff time.Time) bool {
+	h.sessMu.RLock()
+	sess := h.sessions[nodeID]
+	h.sessMu.RUnlock()
+	return sess != nil && !sess.lastSeen().Before(cutoff)
+}
+
+func (h *SessionHub) checkOfflineNodes(ctx context.Context) {
+	h.checkOfflineNodesAt(ctx, tz.Now())
+}
+
+func (h *SessionHub) checkOfflineNodesAt(ctx context.Context, now time.Time) {
+	timeout := h.offlineTimeout()
+	cutoff := now.Add(-timeout)
+	activeIDs := h.freshSessionNodeIDs(cutoff)
+
+	ids, err := h.repo.MarkStaleNodesOffline(ctx, cutoff, activeIDs...)
+	if err != nil {
+		log.Printf("[hub] mark stale nodes offline failed: %v", err)
+		return
+	}
+	for _, id := range ids {
+		// Re-check in-memory session after DB update in case the agent reconnected
+		// or sent fresh traffic while the DB update waited on a lock.
+		if h.hasFreshSession(id, cutoff) {
+			log.Printf("[hub] skip stale offline alert for %s: active session has fresh heartbeat", id)
+			continue
+		}
+		title := fmt.Sprintf("Node %s heartbeat timed out (offline)", id)
+		log.Printf("[hub] %s", title)
+		h.publishGlobalEvent(GlobalEvent{
+			Type:        "node.offline",
+			NodeID:      id,
+			Title:       title,
+			Severity:    "warning",
+			TimestampMs: time.Now().UnixMilli(),
+		})
+		if h.notifier != nil {
+			if err := h.notifier.Notify(ctx, notifier.Message{
+				DedupeKey: "node-offline:" + id,
+				Title:     title,
+				Content:   title,
+				Severity:  "warning",
+				NodeID:    id,
+				Host:      id,
+				EventType: "NODE_OFFLINE",
+			}); err != nil {
+				log.Printf("[alert] node offline notify failed (%s): %v", id, err)
 			}
 		}
 	}

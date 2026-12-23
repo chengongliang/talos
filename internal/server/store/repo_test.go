@@ -441,3 +441,64 @@ func TestSystemSettingsAndNodeMetricsAlertPersistence(t *testing.T) {
 		t.Fatal("expected suppress_seconds > 86400 to be rejected")
 	}
 }
+
+func TestNodeMetricsCreatedAtIndexAndPurge(t *testing.T) {
+	repo := openTestRepo(t)
+	ctx := context.Background()
+
+	if !repo.db.Migrator().HasIndex(&NodeMetric{}, "idx_node_metrics_created_at") {
+		t.Fatal("expected idx_node_metrics_created_at index on node_metrics.created_at")
+	}
+	if !repo.db.Migrator().HasIndex(&NodeMetric{}, "idx_node_metric_ts") {
+		t.Fatal("expected idx_node_metric_ts composite index on node_metrics")
+	}
+
+	now := time.Now()
+	if err := repo.SaveNodeMetric(ctx, &NodeMetric{NodeID: "n1", CPUPercent: 10, CreatedAt: now.Add(-10 * 24 * time.Hour)}); err != nil {
+		t.Fatalf("SaveNodeMetric old: %v", err)
+	}
+	if err := repo.SaveNodeMetric(ctx, &NodeMetric{NodeID: "n1", CPUPercent: 20, CreatedAt: now.Add(-1 * time.Hour)}); err != nil {
+		t.Fatalf("SaveNodeMetric recent: %v", err)
+	}
+
+	removed, err := repo.PurgeOldMetrics(ctx, now.Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("PurgeOldMetrics: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 purged row, got %d", removed)
+	}
+}
+
+func TestMarkStaleNodesOfflineExcludesFreshSessions(t *testing.T) {
+	repo := openTestRepo(t)
+	ctx := context.Background()
+
+	for _, id := range []string{"node-live", "node-dead"} {
+		if err := repo.UpsertNodeRegistration(ctx, &Node{
+			ID:        id,
+			Hostname:  id,
+			PrimaryIP: "10.0.0.1",
+		}); err != nil {
+			t.Fatalf("UpsertNodeRegistration(%s): %v", id, err)
+		}
+	}
+
+	cutoff := time.Now().Add(2 * time.Minute)
+	ids, err := repo.MarkStaleNodesOffline(ctx, cutoff, "node-live")
+	if err != nil {
+		t.Fatalf("MarkStaleNodesOffline: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != "node-dead" {
+		t.Fatalf("expected only node-dead marked offline, got %v", ids)
+	}
+
+	liveNode, err := repo.GetNode(ctx, "node-live")
+	if err != nil || !liveNode.Online {
+		t.Fatalf("expected node-live to stay online, got node=%+v err=%v", liveNode, err)
+	}
+	deadNode, err := repo.GetNode(ctx, "node-dead")
+	if err != nil || deadNode.Online {
+		t.Fatalf("expected node-dead to be offline, got node=%+v err=%v", deadNode, err)
+	}
+}

@@ -186,13 +186,17 @@ func (r *Repo) ListMetricsAlertDisabledNodeIDs(ctx context.Context) ([]string, e
 	return ids, err
 }
 
-// MarkStaleNodesOffline sets online=false for nodes whose last_seen_at exceeds cutoff and returns affected IDs.
-func (r *Repo) MarkStaleNodesOffline(ctx context.Context, cutoff time.Time) ([]string, error) {
-	var stale []Node
-	if err := r.db.WithContext(ctx).
+// MarkStaleNodesOffline sets online=false for nodes whose last_seen_at exceeds cutoff
+// (excluding any node IDs known to have a fresh active in-memory session) and returns affected IDs.
+func (r *Repo) MarkStaleNodesOffline(ctx context.Context, cutoff time.Time, excludeIDs ...string) ([]string, error) {
+	q := r.db.WithContext(ctx).
 		Select("id").
-		Where("online = ? AND last_seen_at < ?", true, cutoff).
-		Find(&stale).Error; err != nil {
+		Where("online = ? AND last_seen_at < ?", true, cutoff)
+	if len(excludeIDs) > 0 {
+		q = q.Where("id NOT IN ?", excludeIDs)
+	}
+	var stale []Node
+	if err := q.Find(&stale).Error; err != nil {
 		return nil, err
 	}
 	if len(stale) == 0 {
@@ -202,8 +206,25 @@ func (r *Repo) MarkStaleNodesOffline(ctx context.Context, cutoff time.Time) ([]s
 	for _, n := range stale {
 		ids = append(ids, n.ID)
 	}
-	if err := r.db.WithContext(ctx).Model(&Node{}).Where("id IN ?", ids).Update("online", false).Error; err != nil {
-		return nil, err
+	res := r.db.WithContext(ctx).
+		Model(&Node{}).
+		Where("id IN ? AND online = ? AND last_seen_at < ?", ids, true, cutoff).
+		Update("online", false)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, nil
+	}
+	if int(res.RowsAffected) < len(ids) {
+		var confirmed []string
+		if err := r.db.WithContext(ctx).
+			Model(&Node{}).
+			Where("id IN ? AND online = ?", ids, false).
+			Pluck("id", &confirmed).Error; err != nil {
+			return nil, err
+		}
+		return confirmed, nil
 	}
 	return ids, nil
 }

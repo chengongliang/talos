@@ -63,7 +63,7 @@ type NodeMetric struct {
 	ZombieCount     int32     `json:"zombie_count"`
 	OOMKillDelta    uint64    `gorm:"column:oom_kill_delta" json:"oom_kill_delta"`
 	UptimeSec       uint64    `json:"uptime_sec"`
-	CreatedAt       time.Time `gorm:"index:idx_node_metric_ts,priority:2" json:"created_at"`
+	CreatedAt       time.Time `gorm:"index:idx_node_metric_ts,priority:2;index:idx_node_metrics_created_at" json:"created_at"`
 }
 
 // Service stores service monitoring & self-healing specifications.

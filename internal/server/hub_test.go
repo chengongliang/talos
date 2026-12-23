@@ -289,3 +289,94 @@ func TestFailedDispatchCorrelatesHealEvent(t *testing.T) {
 	}
 	t.Fatal("missing notification audit")
 }
+
+func TestOfflineDetectionSkipsFreshActiveSessionAndAlertsRealOutages(t *testing.T) {
+	hub, alerts, mu := newHubForAlertTests(t, conf.MetricsAlertConf{}, 0)
+	hub.cfg.NodeOfflineTimeoutSec = 45
+	ctx := context.Background()
+
+	// Register two additional nodes alongside node-cpu-1.
+	for _, id := range []string{"node-half-open", "node-disconnected"} {
+		if err := hub.repo.UpsertNodeRegistration(ctx, &store.Node{
+			ID:        id,
+			Hostname:  id,
+			PrimaryIP: "10.79.10.22",
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+
+	// Simulate DB write stall: all three nodes' DB last_seen_at are ~2m older than checkNow.
+	checkNow := time.Now().Add(2 * time.Minute)
+
+	// 1. node-cpu-1 has a live gRPC session with a fresh in-memory heartbeat (10s ago).
+	liveSess := &agentSession{nodeID: "node-cpu-1"}
+	liveSess.touch(checkNow.Add(-10 * time.Second))
+
+	// 2. node-half-open still has a map entry (half-open TCP socket), but no traffic for 90s.
+	halfOpenSess := &agentSession{nodeID: "node-half-open"}
+	halfOpenSess.touch(checkNow.Add(-90 * time.Second))
+
+	// 3. node-disconnected has no session at all.
+	hub.sessMu.Lock()
+	hub.sessions["node-cpu-1"] = liveSess
+	hub.sessions["node-half-open"] = halfOpenSess
+	hub.sessMu.Unlock()
+
+	hub.checkOfflineNodesAt(ctx, checkNow)
+	waitForAlertCount(t, alerts, mu, 2)
+
+	// node-cpu-1 must stay online in DB and MUST NOT receive an offline alert.
+	liveNode, err := hub.repo.GetNode(ctx, "node-cpu-1")
+	if err != nil || !liveNode.Online {
+		t.Fatalf("expected node-cpu-1 to remain online during DB stall, got node=%+v err=%v", liveNode, err)
+	}
+
+	// node-half-open and node-disconnected must both be marked offline and alerted.
+	for _, id := range []string{"node-half-open", "node-disconnected"} {
+		n, err := hub.repo.GetNode(ctx, id)
+		if err != nil || n.Online {
+			t.Fatalf("expected %s to be marked offline, got node=%+v err=%v", id, n, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*alerts) != 2 {
+		t.Fatalf("expected exactly 2 offline alerts, got %d: %+v", len(*alerts), *alerts)
+	}
+	for _, a := range *alerts {
+		if a.Event != "NODE_OFFLINE" {
+			t.Fatalf("expected NODE_OFFLINE alert, got %+v", a)
+		}
+		if a.Host == "node-cpu-1" {
+			t.Fatalf("unexpected false-positive offline alert for live session node-cpu-1: %+v", a)
+		}
+	}
+}
+
+func TestSessionMetricsQueueDropsOldestWithoutBlocking(t *testing.T) {
+	sess := &agentSession{
+		nodeID:    "node-queue",
+		metricsCh: make(chan *talospb.NodeMetricsReport, sessionMetricsQueueSize),
+	}
+	for i := 1; i <= 10; i++ {
+		if !sess.enqueueMetrics(&talospb.NodeMetricsReport{CpuPercent: float64(i)}) {
+			t.Fatalf("enqueueMetrics(%d) unexpectedly failed", i)
+		}
+	}
+	var got []float64
+	for len(sess.metricsCh) > 0 {
+		rep := <-sess.metricsCh
+		got = append(got, rep.GetCpuPercent())
+	}
+	if len(got) != sessionMetricsQueueSize {
+		t.Fatalf("expected %d buffered metrics, got %d: %v", sessionMetricsQueueSize, len(got), got)
+	}
+	want := []float64{7, 8, 9, 10}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("expected newest metrics %v, got %v", want, got)
+		}
+	}
+}
