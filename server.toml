@@ -49,3 +49,8 @@ model = "gpt-4o-mini"
 timeout_sec = 45
 read_only_mode = true
 auto_diagnose_on_alert = false
+
+[agent_install]
+bin_dir = ""             # 留空自动探测 /opt/talos/agents 或 ./build/agents
+public_grpc_addr = ""    # Agent 上报 gRPC 地址，如 10.0.0.10:50052（留空自动识别）
+public_download_url = "" # 一键安装脚本与二进制下载基准地址（留空自动识别）

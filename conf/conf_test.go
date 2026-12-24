@@ -151,3 +151,31 @@ oom_alert_enabled = false
 		t.Fatalf("unexpected overridden metrics_alert config: %+v", cfg.MetricsAlert)
 	}
 }
+
+func TestLoadServerConfigAgentInstallOverrides(t *testing.T) {
+	dir := t.TempDir()
+	tomlContent := `
+[agent_install]
+bin_dir = "/opt/talos/agents"
+public_grpc_addr = "10.0.0.10:50052"
+public_download_url = "https://talos.example.com"
+`
+	if err := os.WriteFile(filepath.Join(dir, "server.toml"), []byte(tomlContent), 0600); err != nil {
+		t.Fatalf("write server.toml: %v", err)
+	}
+	t.Setenv("TALOS_SERVER_AGENT_INSTALL_PUBLIC_GRPC_ADDR", "10.0.0.20:30052")
+
+	cfg, err := LoadServerConfig(ServerLoadOptions{ConfDir: dir})
+	if err != nil {
+		t.Fatalf("LoadServerConfig failed: %v", err)
+	}
+	if cfg.AgentInstall.BinDir != "/opt/talos/agents" {
+		t.Fatalf("unexpected bin_dir: %q", cfg.AgentInstall.BinDir)
+	}
+	if cfg.AgentInstall.PublicGRPCAddr != "10.0.0.20:30052" {
+		t.Fatalf("expected env override for public_grpc_addr, got %q", cfg.AgentInstall.PublicGRPCAddr)
+	}
+	if cfg.AgentInstall.PublicDownloadURL != "https://talos.example.com" {
+		t.Fatalf("unexpected public_download_url: %q", cfg.AgentInstall.PublicDownloadURL)
+	}
+}

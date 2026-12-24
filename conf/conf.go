@@ -38,6 +38,14 @@ type ServerConf struct {
 	MetricsAlert          MetricsAlertConf `mapstructure:"metrics_alert" json:"metrics_alert"`
 	Alert                 AlertConf        `mapstructure:"alert" json:"alert"`
 	AI                    AIConf           `mapstructure:"ai" json:"ai"`
+	AgentInstall          AgentInstallConf `mapstructure:"agent_install" json:"agent_install"`
+}
+
+// AgentInstallConf controls one-click agent installer defaults and bundled binary discovery.
+type AgentInstallConf struct {
+	BinDir            string `mapstructure:"bin_dir" json:"bin_dir"`
+	PublicGRPCAddr    string `mapstructure:"public_grpc_addr" json:"public_grpc_addr"`
+	PublicDownloadURL string `mapstructure:"public_download_url" json:"public_download_url"`
 }
 
 // DatabaseConf defines MySQL or SQLite storage settings.
@@ -358,4 +366,7 @@ func bindServerDefaults(v *viper.Viper, cfg ServerConf) {
 	v.SetDefault("ai.timeout_sec", cfg.AI.TimeoutSec)
 	v.SetDefault("ai.read_only_mode", cfg.AI.ReadOnlyMode)
 	v.SetDefault("ai.auto_diagnose_on_alert", cfg.AI.AutoDiagnoseOnAlert)
+	v.SetDefault("agent_install.bin_dir", cfg.AgentInstall.BinDir)
+	v.SetDefault("agent_install.public_grpc_addr", cfg.AgentInstall.PublicGRPCAddr)
+	v.SetDefault("agent_install.public_download_url", cfg.AgentInstall.PublicDownloadURL)
 }

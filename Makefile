@@ -44,11 +44,20 @@ build: clean
 
 ## build-linux: build static linux binaries into ./build
 build-linux: clean
-	@mkdir -p build
-	@echo "  >  Building static linux talos-agent..."
-	@CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s" -o build/talos-agent ./cmd/agent
+	@mkdir -p build build/agents
+	@echo "  >  Building static linux talos-agent (amd64 & arm64)..."
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-w -s" -o build/agents/talos-agent-linux-amd64 ./cmd/agent
+	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-w -s" -o build/agents/talos-agent-linux-arm64 ./cmd/agent
+	@cp build/agents/talos-agent-linux-amd64 build/talos-agent
 	@echo "  >  Building static linux talos-server..."
-	@CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s" -o build/talos-server ./cmd/server
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-w -s" -o build/talos-server ./cmd/server
+
+## build-agents: build static linux talos-agent binaries (amd64 & arm64) for server bundling
+build-agents:
+	@mkdir -p build/agents
+	@echo "  >  Building static linux talos-agent (amd64 & arm64)..."
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-w -s" -o build/agents/talos-agent-linux-amd64 ./cmd/agent
+	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-w -s" -o build/agents/talos-agent-linux-arm64 ./cmd/agent
 
 ## build-windows: build windows agent binary into ./build
 build-windows: clean

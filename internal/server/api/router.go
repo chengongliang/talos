@@ -30,28 +30,39 @@ type HubService interface {
 
 // Handler groups HTTP REST, SSE, and AI/MCP handlers.
 type Handler struct {
-	cfg     *conf.ServerConf
-	repo    *store.Repo
-	hub     HubService
-	toolset *ai.Toolset
-	mcp     *ai.MCPServer
-	llm     *ai.LLMClient
+	cfg      *conf.ServerConf
+	repo     *store.Repo
+	hub      HubService
+	toolset  *ai.Toolset
+	mcp      *ai.MCPServer
+	llm      *ai.LLMClient
+	binaries *agentBinaryCatalog
 }
 
 // NewRouter constructs the complete HTTP/SSE/MCP router with CORS and API Key auth middleware.
 func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *ai.Toolset, mcpSrv *ai.MCPServer, llm *ai.LLMClient) http.Handler {
+	binDir := ""
+	if cfg != nil {
+		binDir = cfg.AgentInstall.BinDir
+	}
 	h := &Handler{
-		cfg:     cfg,
-		repo:    repo,
-		hub:     hub,
-		toolset: toolset,
-		mcp:     mcpSrv,
-		llm:     llm,
+		cfg:      cfg,
+		repo:     repo,
+		hub:      hub,
+		toolset:  toolset,
+		mcp:      mcpSrv,
+		llm:      llm,
+		binaries: newAgentBinaryCatalog(binDir),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("GET /ping", h.handleHealthz)
+
+	// Agent one-click installer & binary distribution
+	mux.HandleFunc("GET /api/v1/agents/install-info", h.handleAgentInstallInfo)
+	mux.HandleFunc("GET /api/v1/agents/install.sh", h.handleAgentInstallScript)
+	mux.HandleFunc("GET /api/v1/agents/download", h.handleAgentDownload)
 
 	// Nodes & metrics
 	mux.HandleFunc("GET /api/v1/nodes", h.handleListNodes)
@@ -61,6 +72,8 @@ func NewRouter(cfg *conf.ServerConf, repo *store.Repo, hub HubService, toolset *
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/metrics-alert", h.handleSetNodeMetricsAlert)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/logs", h.handleReadNodeLog)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/files", h.handleSyncNodeFile)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/discover-services", h.handleDiscoverNodeServices)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/quick-monitor", h.handleQuickMonitorServices)
 
 	// Services & bindings
 	mux.HandleFunc("GET /api/v1/services", h.handleListServices)
@@ -178,7 +191,8 @@ func (h *Handler) corsMiddleware(next http.Handler) http.Handler {
 
 func (h *Handler) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/ping" {
+		switch r.URL.Path {
+		case "/healthz", "/ping", "/api/v1/agents/install.sh", "/api/v1/agents/download":
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -225,6 +225,11 @@ auto_diagnose_on_alert = false         # true 时故障自愈事件异步生成 
 | `PUT /api/v1/nodes/{id}/metrics-alert` | 启停单节点主机指标告警（`{"enabled": true|false}`，在线/离线节点均支持，实时生效并持久化） |
 | `POST /api/v1/nodes/{id}/logs` | 安全远程读取节点日志尾部 N 行与关键字匹配（拦截敏感文件） |
 | `POST /api/v1/nodes/{id}/files` | 原子分发配置或脚本（支持明文/Base64、SHA256 校验、旧文件备份与 `post_cmd`） |
+| `POST /api/v1/nodes/{id}/discover-services` | 只读采集在线节点运行中的 Systemd / Docker / TCP 监听进程，智能去重分类并比对已有规则返回一键监控建议 |
+| `POST /api/v1/nodes/{id}/quick-monitor` | 批量将发现项创建为自愈策略并绑定当前节点（或追加绑定已有策略），一次性热同步至在线 Agent |
+| `GET /api/v1/agents/install-info` | 查询 Agent 版本、内置多架构二进制 SHA-256 及默认接入地址（仅在开启 `security.api_key` 时返回 `auth_token`） |
+| `GET /api/v1/agents/install.sh` | 公开无密钥端点，动态渲染 Linux 一键安装脚本（支持 `--server`、`--download-base`、`--token`、`--insecure`、`--force` 等） |
+| `GET /api/v1/agents/download` | 公开无密钥端点，按 `arch=amd64\|arm64` 直发静态编译 `talos-agent` 二进制（传 `checksum=1` 返回 SHA-256） |
 
 ### 2. 服务监控与自愈策略
 | 方法与路径 | 说明 |
@@ -282,7 +287,16 @@ URL: http://<server-ip>:50050/mcp?api_key=change-me-api-key
 
 ## 生产部署
 
-### Agent (Systemd)
+### Agent (一键安装 / Systemd)
+服务端镜像默认内置 `linux/amd64` 与 `linux/arm64` 静态二进制（`/opt/talos/agents/`），目标 Linux 主机可直接内网拉取安装（无需公网）：
+```bash
+curl -sSfL 'http://<talos-server-ip>:50050/api/v1/agents/install.sh' | sudo bash -s -- \
+  --server '<talos-server-ip>:50052' \
+  --download-base 'http://<talos-server-ip>:50050' \
+  --token '<cluster-auth-token>'
+```
+
+手工部署方式：
 ```bash
 sudo mkdir -p /usr/local/talos /etc/talos /var/lib/talos
 sudo cp build/talos-agent /usr/local/talos/talos-agent

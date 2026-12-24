@@ -506,6 +506,15 @@ func (r *Repo) ReplaceServiceBindings(ctx context.Context, serviceID uint64, nod
 
 // GetServicesForNode resolves all enabled services bound to either nodeID or primaryIP.
 func (r *Repo) GetServicesForNode(ctx context.Context, nodeID, primaryIP string) ([]Service, error) {
+	return r.getServicesForNode(ctx, nodeID, primaryIP, true)
+}
+
+// GetBoundServicesForNode resolves all services (enabled or disabled) bound to either nodeID or primaryIP.
+func (r *Repo) GetBoundServicesForNode(ctx context.Context, nodeID, primaryIP string) ([]Service, error) {
+	return r.getServicesForNode(ctx, nodeID, primaryIP, false)
+}
+
+func (r *Repo) getServicesForNode(ctx context.Context, nodeID, primaryIP string, enabledOnly bool) ([]Service, error) {
 	keys := make([]string, 0, 2)
 	if nodeID != "" {
 		keys = append(keys, nodeID)
@@ -527,8 +536,24 @@ func (r *Repo) GetServicesForNode(ctx context.Context, nodeID, primaryIP string)
 	if len(serviceIDs) == 0 {
 		return []Service{}, nil
 	}
+	q := r.db.WithContext(ctx).Where("id IN ?", serviceIDs)
+	if enabledOnly {
+		q = q.Where("enabled = ?", true)
+	}
 	var services []Service
-	if err := r.db.WithContext(ctx).Where("id IN ? AND enabled = ?", serviceIDs, true).Order("id ASC").Find(&services).Error; err != nil {
+	if err := q.Order("id ASC").Find(&services).Error; err != nil {
+		return nil, err
+	}
+	for i := range services {
+		normalizeService(&services[i])
+	}
+	return services, nil
+}
+
+// ListAllServices returns all supervised service definitions without pagination cap.
+func (r *Repo) ListAllServices(ctx context.Context) ([]Service, error) {
+	var services []Service
+	if err := r.db.WithContext(ctx).Order("id ASC").Find(&services).Error; err != nil {
 		return nil, err
 	}
 	for i := range services {
