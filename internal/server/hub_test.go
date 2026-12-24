@@ -380,3 +380,84 @@ func TestSessionMetricsQueueDropsOldestWithoutBlocking(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitTaskCompletionPersistsBeforeNotify(t *testing.T) {
+	hub, _, _ := newHubForAlertTests(t, conf.MetricsAlertConf{}, 60)
+	ctx := context.Background()
+
+	const taskID = "discover-race-task-1"
+	if err := hub.repo.CreateTaskExecution(ctx, &store.TaskExecution{
+		TaskID:  taskID,
+		NodeID:  "node-cpu-1",
+		Source:  "discover",
+		Command: "echo ok",
+		Status:  "pending",
+	}); err != nil {
+		t.Fatalf("CreateTaskExecution: %v", err)
+	}
+
+	// Subscribe BEFORE terminal event arrives (mirrors WaitTaskCompletion & SSE callers).
+	_, subCh, done, unsub := hub.SubscribeTask(taskID)
+	defer unsub()
+	if done {
+		t.Fatalf("expected task not done before terminal event")
+	}
+
+	waitDone := make(chan *store.TaskExecution, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		rec, err := hub.WaitTaskCompletion(ctx, taskID)
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		waitDone <- rec
+	}()
+
+	hub.handleTaskStreamEvent(ctx, &talospb.TaskStreamEvent{
+		TaskId: taskID,
+		Stage:  talospb.TaskStage_TASK_STAGE_STARTED,
+	})
+	hub.handleTaskStreamEvent(ctx, &talospb.TaskStreamEvent{
+		TaskId: taskID,
+		Stage:  talospb.TaskStage_TASK_STAGE_STDOUT,
+		Chunk:  "===TALOS_PORTS===",
+	})
+	hub.handleTaskStreamEvent(ctx, &talospb.TaskStreamEvent{
+		TaskId:     taskID,
+		Stage:      talospb.TaskStage_TASK_STAGE_FINISHED,
+		ExitCode:   0,
+		DurationMs: 42,
+	})
+
+	// Immediately upon receiving the terminal event from SubscribeTask, DB MUST already be finalized.
+	sawFinished := false
+	for !sawFinished {
+		select {
+		case ev := <-subCh:
+			if ev.Stage == "finished" {
+				sawFinished = true
+				dbRec, err := hub.repo.GetTaskExecution(ctx, taskID)
+				if err != nil {
+					t.Fatalf("GetTaskExecution right after terminal event: %v", err)
+				}
+				if dbRec.Status != "finished" || !strings.Contains(dbRec.Output, "===TALOS_PORTS===") {
+					t.Fatalf("expected DB finalized before subscriber notify, got status=%q output=%q", dbRec.Status, dbRec.Output)
+				}
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for finished event")
+		}
+	}
+
+	select {
+	case err := <-waitErr:
+		t.Fatalf("WaitTaskCompletion failed: %v", err)
+	case rec := <-waitDone:
+		if rec.Status != "finished" || !strings.Contains(rec.Output, "===TALOS_PORTS===") {
+			t.Fatalf("WaitTaskCompletion returned stale record: status=%q output=%q", rec.Status, rec.Output)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for WaitTaskCompletion")
+	}
+}

@@ -91,15 +91,17 @@ func (s *agentSession) send(msg *talospb.ServerMessage) error {
 }
 
 type taskStreamState struct {
-	mu         sync.Mutex
-	chunks     []TaskChunkEvent
-	outputBuf  strings.Builder
-	truncated  bool
-	done       bool
-	exitCode   int32
-	durationMs int64
-	updatedAt  time.Time
-	subs       map[chan TaskChunkEvent]struct{}
+	mu          sync.Mutex
+	chunks      []TaskChunkEvent
+	outputBuf   strings.Builder
+	truncated   bool
+	done        bool
+	finalStage  string
+	finalOutput string
+	exitCode    int32
+	durationMs  int64
+	updatedAt   time.Time
+	subs        map[chan TaskChunkEvent]struct{}
 }
 
 type singleMetricState struct {
@@ -934,7 +936,60 @@ func (h *SessionHub) handleTaskStreamEvent(ctx context.Context, ev *talospb.Task
 		TimestampMs: ev.GetTimestampMs(),
 	}
 
+	isTerminal := ev.GetStage() == talospb.TaskStage_TASK_STAGE_FINISHED ||
+		ev.GetStage() == talospb.TaskStage_TASK_STAGE_FAILED ||
+		ev.GetStage() == talospb.TaskStage_TASK_STAGE_CANCELLED
+
 	ts := h.getOrCreateTaskStream(ev.GetTaskId())
+	if isTerminal {
+		ts.mu.Lock()
+		fullOutput := strings.TrimRight(ts.outputBuf.String(), "\n")
+		if ev.GetChunk() != "" && fullOutput == "" {
+			fullOutput = ev.GetChunk()
+		}
+		truncated := ts.truncated
+		ts.mu.Unlock()
+
+		// Persist terminal status & output BEFORE marking done and notifying subscribers,
+		// so WaitTaskCompletion / SSE callers reading DB on completion never observe stale "running" rows.
+		if !strings.HasPrefix(ev.GetTaskId(), "heal:") {
+			_ = h.repo.FinalizeTaskExecution(
+				ctx,
+				ev.GetTaskId(),
+				stageStr,
+				ev.GetExitCode(),
+				fullOutput,
+				truncated,
+				ev.GetDurationMs(),
+				tz.Now(),
+			)
+		}
+
+		ts.mu.Lock()
+		ts.updatedAt = time.Now()
+		if len(ts.chunks) < 5000 {
+			ts.chunks = append(ts.chunks, chunk)
+		}
+		ts.done = true
+		ts.finalStage = stageStr
+		ts.finalOutput = fullOutput
+		ts.exitCode = ev.GetExitCode()
+		ts.durationMs = ev.GetDurationMs()
+		subs := make([]chan TaskChunkEvent, 0, len(ts.subs))
+		for sub := range ts.subs {
+			subs = append(subs, sub)
+		}
+		ts.mu.Unlock()
+
+		for _, sub := range subs {
+			select {
+			case sub <- chunk:
+			default:
+			}
+		}
+		return
+	}
+
 	ts.mu.Lock()
 	ts.updatedAt = time.Now()
 	if len(ts.chunks) < 5000 {
@@ -951,19 +1006,6 @@ func (h *SessionHub) handleTaskStreamEvent(ctx context.Context, ev *talospb.Task
 			ts.truncated = true
 		}
 	}
-	isTerminal := ev.GetStage() == talospb.TaskStage_TASK_STAGE_FINISHED ||
-		ev.GetStage() == talospb.TaskStage_TASK_STAGE_FAILED ||
-		ev.GetStage() == talospb.TaskStage_TASK_STAGE_CANCELLED
-	if isTerminal {
-		ts.done = true
-		ts.exitCode = ev.GetExitCode()
-		ts.durationMs = ev.GetDurationMs()
-	}
-	fullOutput := strings.TrimRight(ts.outputBuf.String(), "\n")
-	if isTerminal && ev.GetChunk() != "" && fullOutput == "" {
-		fullOutput = ev.GetChunk()
-	}
-	truncated := ts.truncated
 	subs := make([]chan TaskChunkEvent, 0, len(ts.subs))
 	for sub := range ts.subs {
 		subs = append(subs, sub)
@@ -977,21 +1019,8 @@ func (h *SessionHub) handleTaskStreamEvent(ctx context.Context, ev *talospb.Task
 		}
 	}
 
-	if !strings.HasPrefix(ev.GetTaskId(), "heal:") {
-		if ev.GetStage() == talospb.TaskStage_TASK_STAGE_STARTED {
-			_ = h.repo.UpdateTaskStarted(ctx, ev.GetTaskId(), tz.Now())
-		} else if isTerminal {
-			_ = h.repo.FinalizeTaskExecution(
-				ctx,
-				ev.GetTaskId(),
-				stageStr,
-				ev.GetExitCode(),
-				fullOutput,
-				truncated,
-				ev.GetDurationMs(),
-				tz.Now(),
-			)
-		}
+	if !strings.HasPrefix(ev.GetTaskId(), "heal:") && ev.GetStage() == talospb.TaskStage_TASK_STAGE_STARTED {
+		_ = h.repo.UpdateTaskStarted(ctx, ev.GetTaskId(), tz.Now())
 	}
 }
 
@@ -1446,7 +1475,37 @@ func (h *SessionHub) WaitTaskCompletion(ctx context.Context, taskID string) (*st
 			}
 		}
 	}
-	return h.repo.GetTaskExecution(ctx, taskID)
+	rec, err := h.repo.GetTaskExecution(ctx, taskID)
+	ts := h.getOrCreateTaskStream(taskID)
+	ts.mu.Lock()
+	tsDone := ts.done
+	finalStage := ts.finalStage
+	finalOutput := ts.finalOutput
+	exitCode := ts.exitCode
+	durationMs := ts.durationMs
+	truncated := ts.truncated
+	ts.mu.Unlock()
+
+	if tsDone && finalStage != "" {
+		if err != nil {
+			return &store.TaskExecution{
+				TaskID:     taskID,
+				Status:     finalStage,
+				Output:     finalOutput,
+				ExitCode:   exitCode,
+				DurationMs: durationMs,
+				Truncated:  truncated,
+			}, nil
+		}
+		if rec != nil && (rec.Status == "running" || rec.Status == "pending" || (rec.Output == "" && finalOutput != "")) {
+			rec.Status = finalStage
+			rec.Output = finalOutput
+			rec.ExitCode = exitCode
+			rec.DurationMs = durationMs
+			rec.Truncated = truncated
+		}
+	}
+	return rec, err
 }
 
 // CancelTask sends a cancellation signal for a running task to its target node.
